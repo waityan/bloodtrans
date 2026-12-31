@@ -2,8 +2,8 @@
  * Blood 主程序跑事件循环做方向/引擎决策（main.blood），本层只往事件
  * 队列投递翻译请求，决策回来后在本层异步执行（NSURLSession / helper
  * 子进程），完成回主线程刷 UI。全程无 C→Blood 回调，UI 不冻结。
- * 引擎：0 Apple 本地（Swift helper 子进程）/ 1 Bing 云端（Edge auth
- * 无 key 通道）/ 2 大模型（OpenAI 兼容，key 存 Keychain）。
+ * 引擎：0 Apple 本地（Swift helper 子进程）/ 1 Bing 云端（Edge translatetext
+ * 无鉴权端点，非官方）/ 2 大模型（OpenAI 兼容，key 存 Keychain）。
  * 不申请任何 TCC 权限（无屏幕录制/辅助功能需求）。
  */
 #import <AppKit/AppKit.h>
@@ -218,61 +218,76 @@ static void bt_http_json(NSURLRequest *req, void (^cb)(id json, NSInteger status
     [t resume];
 }
 
-/* Bing：Edge auth 无 key 通道。2026-12-31 实测 auth 端点 404（微软已
- * 下线），代码按历史协议实现，端点恢复即可用；失败如实报错不静默。 */
-static NSString *g_bing_token = nil;
-static NSDate *g_bing_token_expiry = nil;
-static void bt_run_bing(int dir, NSString *text, BTDone done) {
-    void (^doTranslate)(NSString *) = ^(NSString *token) {
-        NSString *url = [NSString stringWithFormat:
-            @"https://api-edge.cognitive.microsofttranslator.com/translate?api-version=3.0&from=%@&to=%@",
-            bt_src_lang(dir), bt_dst_lang(dir)];
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
-        req.HTTPMethod = @"POST";
-        req.timeoutInterval = 20;
-        [req setValue:[NSString stringWithFormat:@"Bearer %@", token] forHTTPHeaderField:@"Authorization"];
-        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@[@{@"Text": text}] options:0 error:nil];
-        bt_http_json(req, ^(id json, NSInteger status, NSString *err) {
-            if (err) { done(nil, [NSString stringWithFormat:@"Bing 请求失败：%@", err]); return; }
-            if (status == 401) { g_bing_token = nil; }
-            NSString *out = nil;
-            if ([json isKindOfClass:NSArray.class] && [json count]) {
-                NSArray *trs = json[0][@"translations"];
-                if ([trs isKindOfClass:NSArray.class] && trs.count) out = trs[0][@"text"];
-            }
-            if (out.length) done(out, nil);
-            else done(nil, [NSString stringWithFormat:@"Bing 返回异常（HTTP %ld）", (long)status]);
-        });
-    };
-    if (g_bing_token.length && g_bing_token_expiry.timeIntervalSinceNow > 60) {
-        doTranslate(g_bing_token);
-        return;
+/* Bing：Edge translatetext 无鉴权端点（沉浸式翻译同款路线）。
+ * 原 edge.microsoft.com/translate/auth 取 JWT 通道已被微软下线
+ * （2026-12-31 实测 404），新端点 POST 裸字符串数组、无需 token。
+ * 非官方接口、无 SLA，微软可能再改；失败如实报错不静默。
+ * 该端点有 always-on tag aligner：纯文本里的 < > & 先转义再送，
+ * 输出做 HTML entity decode，避免标签对齐把符号吞掉或留下 &amp;。 */
+static NSString *bt_html_escape(NSString *text) {
+    NSString *s = [text stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
+    s = [s stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+    s = [s stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
+    return s;
+}
+/* 单遍 decode：&amp;lt; 只还原成 &lt; 字面，不二次解码。 */
+static NSString *bt_html_unescape(NSString *text) {
+    if (![text containsString:@"&"]) return text;
+    NSMutableString *out = [NSMutableString stringWithCapacity:text.length];
+    NSUInteger i = 0, n = text.length;
+    while (i < n) {
+        unichar c = [text characterAtIndex:i];
+        if (c != '&') { [out appendFormat:@"%C", c]; i++; continue; }
+        NSUInteger semi = NSNotFound;
+        for (NSUInteger j = i + 1; j < MIN(n, i + 12); j++) {
+            unichar d = [text characterAtIndex:j];
+            if (d == ';') { semi = j; break; }
+            if (!(isalnum(d) || d == '#')) break;
+        }
+        if (semi == NSNotFound) { [out appendString:@"&"]; i++; continue; }
+        NSString *ent = [text substringWithRange:NSMakeRange(i + 1, semi - i - 1)];
+        NSString *rep = nil;
+        if ([ent isEqualToString:@"amp"]) rep = @"&";
+        else if ([ent isEqualToString:@"lt"]) rep = @"<";
+        else if ([ent isEqualToString:@"gt"]) rep = @">";
+        else if ([ent isEqualToString:@"quot"]) rep = @"\"";
+        else if ([ent isEqualToString:@"apos"]) rep = @"'";
+        else if ([ent hasPrefix:@"#x"] || [ent hasPrefix:@"#X"]) {
+            unsigned v = 0;
+            if ([[NSScanner scannerWithString:[ent substringFromIndex:2]]
+                    scanHexInt:&v] && v > 0 && v < 0x10000)
+                rep = [NSString stringWithFormat:@"%C", (unichar)v];
+        } else if ([ent hasPrefix:@"#"]) {
+            int v = [ent substringFromIndex:1].intValue;
+            if (v > 0 && v < 0x10000)
+                rep = [NSString stringWithFormat:@"%C", (unichar)v];
+        }
+        if (rep) { [out appendString:rep]; i = semi + 1; }
+        else { [out appendString:@"&"]; i++; }
     }
-    NSMutableURLRequest *auth = [NSMutableURLRequest requestWithURL:
-        [NSURL URLWithString:@"https://edge.microsoft.com/translate/auth"]];
-    auth.timeoutInterval = 15;
-    [auth setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
-        forHTTPHeaderField:@"User-Agent"];
-    NSURLSessionDataTask *t = [NSURLSession.sharedSession dataTaskWithRequest:auth
-        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NSInteger status = [(NSHTTPURLResponse *)resp statusCode];
-                NSString *token = data.length ?
-                    [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-                if (error || status != 200 || token.length < 20) {
-                    done(nil, [NSString stringWithFormat:
-                        @"Bing 不可用：无 key 通道 auth 接口返回 HTTP %ld（微软已下线该通道，2026-12-31 实测）。请改用 Apple 本地或大模型引擎。",
-                        (long)status]);
-                    return;
-                }
-                g_bing_token = token;
-                g_bing_token_expiry = [NSDate dateWithTimeIntervalSinceNow:480];
-                doTranslate(token);
-            });
-        }];
-    g_current_task = t;
-    [t resume];
+    return out;
+}
+static void bt_run_bing(int dir, NSString *text, BTDone done) {
+    NSString *url = [NSString stringWithFormat:
+        @"https://edge.microsoft.com/translate/translatetext?from=%@&to=%@",
+        bt_src_lang(dir), bt_dst_lang(dir)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 20;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:@[bt_html_escape(text)]
+        options:0 error:nil];
+    bt_http_json(req, ^(id json, NSInteger status, NSString *err) {
+        if (err) { done(nil, [NSString stringWithFormat:@"Bing 请求失败：%@", err]); return; }
+        NSString *out = nil;
+        if ([json isKindOfClass:NSArray.class] && [json count]) {
+            NSArray *trs = json[0][@"translations"];
+            if ([trs isKindOfClass:NSArray.class] && trs.count) out = trs[0][@"text"];
+        }
+        if (status == 200 && out.length) done(bt_html_unescape(out), nil);
+        else done(nil, [NSString stringWithFormat:
+            @"Bing 返回异常（HTTP %ld，非官方端点可能已变更）", (long)status]);
+    });
 }
 
 static void bt_run_llm(int dir, NSString *text, BTDone done) {

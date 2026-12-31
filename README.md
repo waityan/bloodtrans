@@ -8,7 +8,7 @@
 | 引擎 | 实现 | 状态（2026-12-31 实测） |
 |---|---|---|
 | Apple 本地 | Swift helper 子进程，Translation framework `TranslationSession(installedSource:)`，语言包装好后完全离线 | 本机语言包未装；弹窗内「下载语言包」走 SwiftUI `.translationTask` 触发系统下载 sheet，装完即可离线译 |
-| Bing | Edge auth 无 key 通道（`edge.microsoft.com/translate/auth` → `api-edge.cognitive.microsofttranslator.com`） | 微软已下线 auth 端点（实测 404），当前不可用，界面如实报错；端点恢复即自动可用 |
+| Bing | Edge 无鉴权端点 `POST edge.microsoft.com/translate/translatetext?from=&to=`，body 裸字符串数组（沉浸式翻译同款路线）；纯文本 `<>&` 转义送、输出 HTML entity decode（端点 tag aligner） | 2026-12-31 VM+Mac 实测中英双向 200。原 `translate/auth` 取 JWT 通道已被微软下线（404）。非官方接口、无 SLA，可能再变，失败界面如实报错 |
 | 大模型 | OpenAI 兼容 `/chat/completions`，设置里填 base URL / model / API key，key 存 macOS 钥匙串 | mock server 端到端已验（快/慢 3s 异步不冻结/401 报错/未配置提示），真 API 待用户填 key 后验 |
 
 方向：自动检测（有汉字→英，否则→简中）或手动中→英/英→中。
@@ -48,6 +48,8 @@ designated requirement 绑 bundle id `com.waityan.bloodtrans`），
 BIN=/Applications/BloodTrans.app/Contents/MacOS/BloodTrans
 $BIN --selftest-ui /tmp/popover.png        # IME 预编辑注入+上屏、复制、离屏渲染
 $BIN --selftest-translate 0 2 "你好"        # 引擎 0/1/2，方向 1 英→中 2 中→英
+$BIN --selftest-translate 1 1 "The weather is nice today."   # Bing 英→中
+$BIN --selftest-translate 1 2 "今天天气不错。"                  # Bing 中→英
 python3 app/tools/mock-llm.py 18765 &      # 大模型 mock（/slow 延迟3s /err 401）
 BT_LLM_BASE_URL=http://127.0.0.1:18765/slow/v1 BT_LLM_KEY=test $BIN --selftest-async
 ```
