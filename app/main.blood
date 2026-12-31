@@ -1,0 +1,56 @@
+namespace bloodtrans
+
+// BloodTrans 主程序：Blood 跑事件循环做方向/引擎决策，
+// ObjC 集成层（native/bt_app.m）独占菜单栏+弹窗+异步网络/helper，
+// 翻译请求经事件队列进 Blood、决策后立即回令 ObjC 异步执行，
+// Blood 永不阻塞等耗时活（弹窗不冻结）。
+
+extern service App {
+    fn init() -> i32 = "bt_app_init"
+    fn wait_event(mut a: i32) -> i32 = "bt_app_wait_event"
+    fn take_text(mut buf: [u8]) -> u64 = "bt_app_take_text"
+    fn execute(engine: i32, direction: i32) = "bt_app_execute"
+    fn show_status(utf8: [u8]) = "bt_app_show_status"
+    fn log(utf8: [u8]) = "bt_app_log"
+}
+
+fn log_line(text: str) needs { App } {
+    App.log(std.bytes.of_str(text))
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    provide { App } {
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "--version" {
+            std.sys.Stdio.write_out("BloodTrans 0.1.0 (Blood 0.0.26)\n")?
+            return 0
+        }
+        let _ = App.init()
+        log_line("main start")
+        for _tick in 0..2147483647 {
+            let a: i32 = 0
+            let code = App.wait_event(mut a)
+            if code == 1 {
+                // 翻译请求：a = engine * 16 + mode
+                let engine = a / 16
+                let mode = a % 16
+                let buf = Vec.filled<u8>(262144, 0)
+                let n = App.take_text(mut buf)
+                let text = buf.slice(0, n)
+                let direction = resolve_direction(mode, text)
+                if !valid_engine(engine) {
+                    App.show_status(std.bytes.of_str("引擎无效"))
+                } else if direction == 0 {
+                    App.show_status(std.bytes.of_str("请输入要翻译的中文或英文文本"))
+                } else {
+                    log_line("translate engine=${engine} mode=${mode} direction=${direction} bytes=${n}")
+                    App.execute(engine, direction)
+                }
+            } else if code == 5 && a == 6 {
+                log_line("quit from menu")
+                return 0
+            }
+        }
+        0
+    }
+}
