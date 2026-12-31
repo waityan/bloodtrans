@@ -9,7 +9,7 @@ Package {
             c_sources: ["native/bt_app.m"]
             include_dirs: ["native"]
             c_flags: ["-fobjc-arc", "-O2"]
-            frameworks: ["AppKit", "Foundation", "Security", "ServiceManagement", "Carbon"]
+            frameworks: ["AppKit", "Foundation", "Security", "ServiceManagement", "Carbon", "AVFoundation"]
         }
     }
 }

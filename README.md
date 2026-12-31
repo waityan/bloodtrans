@@ -23,8 +23,9 @@
   - **大模型**：OpenAI 兼容 `/chat/completions`，设置里自填
     base URL / model / API key，key 存 macOS 钥匙串（Keychain），
     不落文件。DeepSeek、通义等 OpenAI 兼容服务换 base/model 即可。
-- 单词模式：输入单个英文单词时，译文下方附音标+词性释义
-  （dictionaryapi.dev 免费无 key，失败静默不影响主译文）。
+- 单词模式：输入单个英文单词时，译文下方出词典卡（单词+音标+发音按钮，
+  词性缩写+中文释义分行；dictionaryapi.dev 免费无 key，释义经 Bing 译中文，
+  失败静默不影响主译文；非单词不显示、弹窗高度自适应）。
 - 历史记录二级页：标题行时钟图标点开，最近 20 条点选回填翻译，
   本地存储，底部可清空。
 - 设置（标题后齿轮图标）：开机启动开关（SMAppService，
@@ -78,7 +79,8 @@ $BIN --selftest-settings-ui /tmp/settings.png  # 设置窗离屏渲染+开机启
 $BIN --selftest-login-item status          # 开机启动状态（on/off 切换）
 $BIN --selftest-hotkey                     # 热键注册+toggle 开/关弹窗
 $BIN --selftest-clipboard                  # 剪贴板自动填入+译（Bing）+同内容不重译
-$BIN --selftest-dict                       # 单词模式 serendipity 音标释义
+$BIN --selftest-dict                       # 单词模式 serendipity 音标+中文释义
+$BIN --selftest-dict-ui run /tmp/dict.png  # 词典卡离屏渲染+发音按钮触发
 $BIN --selftest-history                    # 历史写入/去重/回填/清空（Bing）
 $BIN --selftest-history-ui /tmp/main.png /tmp/history.png  # 主页无列表+二级页20条截图/返回/回填/清空
 $BIN --selftest-memory                     # 引擎/方向记忆恢复

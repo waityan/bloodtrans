@@ -10,6 +10,7 @@
 #import <Security/Security.h>
 #import <ServiceManagement/ServiceManagement.h>
 #import <Carbon/Carbon.h>
+#import <AVFoundation/AVFoundation.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -90,7 +91,14 @@ static NSTextField *g_set_status = nil;
 static NSButton *g_login_check = nil;
 static NSButton *g_autoclip_check = nil;
 static NSButton *g_hotkey_btn = nil;
-static NSTextField *g_dict = nil;
+static NSView *g_dict_card = nil;
+static NSTextField *g_dict_word_label = nil;
+static NSTextField *g_dict_phonetic_label = nil;
+static NSTextField *g_dict_body = nil;
+static NSButton *g_dict_speak_btn = nil;
+static NSString *g_dict_word = nil;
+static CGFloat g_dict_shift = 0; /* 相对 464 基准高的位移：无卡 -38，有卡 卡高-38 */
+static AVSpeechSynthesizer *g_tts = nil;
 static NSTableView *g_history_table = nil;
 static NSMutableArray<NSDictionary *> *g_history = nil;
 static EventHotKeyRef g_hotkey_ref = NULL;
@@ -104,7 +112,9 @@ static void bt_history_add(NSString *text, int engine);
 static void bt_history_load(void);
 static void bt_history_clear(void);
 static BOOL bt_is_single_english_word(NSString *text);
-static void bt_fetch_dictionary(NSString *word, void (^done)(NSString *text));
+static void bt_fetch_dictionary(NSString *word, void (^done)(NSDictionary *card));
+static void bt_dict_hide_card(void);
+static void bt_dict_show_card(NSDictionary *card);
 static NSString *g_stash_text = @"";
 static int g_flight_token = 0;
 static id g_current_task = nil; /* NSURLSessionDataTask 或 NSTask */
@@ -403,12 +413,11 @@ void bt_app_execute(int32_t engine, int32_t direction) {
             bt_set_status([NSString stringWithFormat:@"%@ · %@ · %.0f ms",
                 bt_engine_name(engine), bt_dir_name(direction), ms]);
             bt_history_add(text, engine);
-            if (g_dict) { g_dict.stringValue = @""; g_dict.hidden = YES; }
+            bt_dict_hide_card();
             if (bt_is_single_english_word(text)) {
-                bt_fetch_dictionary(text, ^(NSString *dict) {
-                    if (token != g_flight_token || !dict.length || !g_dict) return;
-                    g_dict.stringValue = dict;
-                    g_dict.hidden = NO;
+                bt_fetch_dictionary(text, ^(NSDictionary *card) {
+                    if (token != g_flight_token || !card) return;
+                    bt_dict_show_card(card);
                 });
             }
         } else {
@@ -486,7 +495,57 @@ static BOOL bt_is_single_english_word(NSString *text) {
     }
     return YES;
 }
-static void bt_fetch_dictionary(NSString *word, void (^done)(NSString *text)) {
+static NSString *bt_pos_abbrev(NSString *pos) {
+    static NSDictionary *map = nil;
+    if (!map) map = @{@"noun": @"n.", @"verb": @"v.", @"adjective": @"adj.",
+        @"adverb": @"adv.", @"pronoun": @"pron.", @"preposition": @"prep.",
+        @"conjunction": @"conj.", @"interjection": @"interj.",
+        @"determiner": @"det.", @"exclamation": @"excl."};
+    return map[pos.lowercaseString] ?: (pos.length ? pos : @"");
+}
+static NSString *bt_truncate_def(NSString *def, NSUInteger maxLen) {
+    NSString *t = [def stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (t.length <= maxLen) return t;
+    return [[t substringToIndex:maxLen] stringByAppendingString:@"…"];
+}
+/* 释义批量译中文（Bing 数组端点一次请求）；失败回英文原文，不连带主译文。
+ * 独立 task，不走 bt_http_json 以免覆盖 g_current_task 的取消目标。 */
+static void bt_bing_translate_defs(NSArray<NSString *> *defs,
+                                   void (^done)(NSArray<NSString *> *out)) {
+    if (!defs.count) { done(defs); return; }
+    NSMutableArray *escaped = [NSMutableArray array];
+    for (NSString *d in defs) [escaped addObject:bt_html_escape(d)];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:
+        @"https://edge.microsoft.com/translate/translatetext?from=en&to=zh-Hans"]];
+    req.HTTPMethod = @"POST";
+    req.timeoutInterval = 8;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+    req.HTTPBody = [NSJSONSerialization dataWithJSONObject:escaped options:0 error:nil];
+    [[NSURLSession.sharedSession dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error || [(NSHTTPURLResponse *)resp statusCode] != 200 || !data) {
+                    done(defs); return;
+                }
+                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (![json isKindOfClass:NSArray.class] || [json count] != defs.count) {
+                    done(defs); return;
+                }
+                NSMutableArray *out = [NSMutableArray array];
+                for (NSUInteger i = 0; i < defs.count; i++) {
+                    NSString *t = nil;
+                    NSArray *trs = json[i][@"translations"];
+                    if ([trs isKindOfClass:NSArray.class] && trs.count)
+                        t = trs[0][@"text"];
+                    [out addObject:t.length ? bt_html_unescape(t) : defs[i]];
+                }
+                done(out);
+            });
+        }] resume];
+}
+/* 返回卡片数据 @{word, phonetic, meanings:[@{pos, defs:[中文释义]}]}，失败 nil */
+static void bt_fetch_dictionary(NSString *word, void (^done)(NSDictionary *card)) {
     NSString *enc = [word.lowercaseString
         stringByAddingPercentEncodingWithAllowedCharacters:
             NSCharacterSet.URLPathAllowedCharacterSet];
@@ -505,38 +564,54 @@ static void bt_fetch_dictionary(NSString *word, void (^done)(NSString *text)) {
                 NSDictionary *entry = json[0];
                 NSString *phonetic = entry[@"phonetic"];
                 if (![phonetic isKindOfClass:NSString.class] || !phonetic.length) {
-                    for (NSDictionary *p in entry[@"phonetics"] ?: @[]) {
-                        if ([p[@"text"] isKindOfClass:NSString.class] &&
-                            [p[@"text"] length]) { phonetic = p[@"text"]; break; }
+                    for (NSDictionary *ph in entry[@"phonetics"] ?: @[]) {
+                        if ([ph[@"text"] isKindOfClass:NSString.class] &&
+                            [ph[@"text"] length]) { phonetic = ph[@"text"]; break; }
                     }
                 }
-                NSMutableArray<NSString *> *lines = [NSMutableArray array];
-                NSArray *meanings = entry[@"meanings"];
-                NSUInteger mcount = MIN((NSUInteger)2, meanings.count);
-                for (NSUInteger i = 0; i < mcount; i++) {
-                    NSDictionary *m = meanings[i];
+                if (![phonetic isKindOfClass:NSString.class]) phonetic = @"";
+                NSMutableArray *meanings = [NSMutableArray array];
+                NSMutableArray<NSString *> *allDefs = [NSMutableArray array];
+                for (NSDictionary *m in entry[@"meanings"] ?: @[]) {
+                    if (meanings.count >= 3) break;
                     NSMutableArray<NSString *> *defs = [NSMutableArray array];
-                    NSArray *ds = m[@"definitions"];
-                    for (NSUInteger j = 0; j < MIN((NSUInteger)2, ds.count); j++)
-                        if ([ds[j][@"definition"] isKindOfClass:NSString.class])
-                            [defs addObject:ds[j][@"definition"]];
+                    for (NSDictionary *d in m[@"definitions"] ?: @[]) {
+                        if (defs.count >= 2) break;
+                        if ([d[@"definition"] isKindOfClass:NSString.class] &&
+                            [d[@"definition"] length]) {
+                            [defs addObject:bt_truncate_def(d[@"definition"], 140)];
+                            [allDefs addObject:defs.lastObject];
+                        }
+                    }
                     if (defs.count)
-                        [lines addObject:[NSString stringWithFormat:@"%@ %@",
-                            m[@"partOfSpeech"] ?: @"",
-                            [defs componentsJoinedByString:@"; "]]];
+                        [meanings addObject:@{@"pos": bt_pos_abbrev(m[@"partOfSpeech"] ?: @""),
+                                              @"defs": defs}];
                 }
-                if (!lines.count && ![phonetic isKindOfClass:NSString.class]) {
-                    done(nil); return;
-                }
-                NSMutableString *out = [NSMutableString string];
-                if ([phonetic isKindOfClass:NSString.class] && phonetic.length)
-                    [out appendFormat:@"%@  ", phonetic];
-                [out appendString:[lines componentsJoinedByString:@"\n"]];
-                done(out.length ? out : nil);
+                if (!meanings.count && !phonetic.length) { done(nil); return; }
+                bt_bing_translate_defs(allDefs, ^(NSArray<NSString *> *zh) {
+                    NSUInteger idx = 0;
+                    NSMutableArray *outMeanings = [NSMutableArray array];
+                    for (NSDictionary *m in meanings) {
+                        NSMutableArray *defs = [NSMutableArray array];
+                        for (NSUInteger i = 0; i < [m[@"defs"] count]; i++)
+                            [defs addObject:bt_truncate_def(zh[idx++], 60)];
+                        [outMeanings addObject:@{@"pos": m[@"pos"], @"defs": defs}];
+                    }
+                    done(@{@"word": word, @"phonetic": phonetic,
+                           @"meanings": outMeanings});
+                });
             });
         }] resume];
 }
-
+static void bt_speak_word(NSString *word) {
+    if (!word.length) return;
+    if (!g_tts) g_tts = [[AVSpeechSynthesizer alloc] init];
+    [g_tts stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    AVSpeechUtterance *u = [AVSpeechUtterance speechUtteranceWithString:word];
+    u.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"en-US"];
+    [g_tts speakUtterance:u];
+    bt_log_ns([NSString stringWithFormat:@"tts speak word=%@", word]);
+}
 /* ================= 全局热键（Carbon，不申请 TCC） ================= */
 static NSString *bt_hotkey_display(UInt32 code, UInt32 mods) {
     static NSDictionary *names = nil;
@@ -600,6 +675,7 @@ static OSStatus bt_register_hotkey(UInt32 code, UInt32 mods) {
 - (void)statusClicked:(id)sender;
 - (void)menuAction:(NSMenuItem *)sender;
 - (void)copyClicked:(id)sender;
+- (void)speakClicked:(id)sender;
 @end
 static BTTarget *g_target = nil;
 @implementation BTTarget
@@ -669,6 +745,10 @@ static BTTarget *g_target = nil;
     [pb clearContents];
     [pb setString:s forType:NSPasteboardTypeString];
     bt_set_status(@"译文已复制");
+}
+- (void)speakClicked:(id)sender {
+    (void)sender;
+    bt_speak_word(g_dict_word);
 }
 - (void)cancelClicked:(id)sender {
     (void)sender;
@@ -742,6 +822,96 @@ static NSButton *bt_button(NSString *title, NSRect r, SEL action) {
     return b;
 }
 
+
+/* 词典卡：译文区下方独立小卡；无卡时弹窗收短 38，不留空白。
+ * 布局法：卡片底边固定 y=50，状态行不动，其余子视图按 shift 整体上下移，
+ * 主视图高 = 464 + shift（无卡 426）。 */
+static void bt_dict_layout(CGFloat cardHeight) {
+    if (!g_main_view || !g_dict_card) return;
+    CGFloat newShift = cardHeight > 0 ? cardHeight - 38 : -38;
+    CGFloat delta = newShift - g_dict_shift;
+    if (delta != 0) {
+        for (NSView *sub in g_main_view.subviews) {
+            if (sub == g_dict_card || sub == g_status) continue;
+            NSRect f = sub.frame;
+            f.origin.y += delta;
+            sub.frame = f;
+        }
+        g_dict_shift = newShift;
+    }
+    NSRect vf = g_main_view.frame;
+    vf.size.height = 464 + g_dict_shift;
+    g_main_view.frame = vf;
+    g_dict_card.frame = NSMakeRect(16, 50, 388, cardHeight);
+    g_dict_card.hidden = cardHeight <= 0;
+    if (g_popover && g_current_popover_view == g_main_view)
+        g_popover.contentSize = vf.size;
+}
+static void bt_dict_hide_card(void) {
+    g_dict_word = nil;
+    bt_dict_layout(0);
+}
+static void bt_dict_show_card(NSDictionary *card) {
+    if (!g_dict_card) return;
+    g_dict_word = card[@"word"];
+    g_dict_word_label.stringValue = card[@"word"] ?: @"";
+    g_dict_phonetic_label.stringValue = card[@"phonetic"] ?: @"";
+    /* 词性标签加粗着色 + 编号释义分行，字号 12（译文 14 小一档） */
+    NSMutableAttributedString *body = [[NSMutableAttributedString alloc] init];
+    NSFont *bodyFont = [NSFont systemFontOfSize:12];
+    NSFont *posFont = [NSFont boldSystemFontOfSize:12];
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.lineSpacing = 2;
+    ps.paragraphSpacing = 5;
+    ps.headIndent = 30;
+    NSArray *meanings = card[@"meanings"] ?: @[];
+    for (NSUInteger i = 0; i < meanings.count; i++) {
+        NSDictionary *m = meanings[i];
+        NSArray *defs = m[@"defs"];
+        for (NSUInteger j = 0; j < defs.count; j++) {
+            if (body.length) [body appendAttributedString:
+                [[NSAttributedString alloc] initWithString:@"\n"]];
+            if (j == 0) {
+                [body appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:[NSString stringWithFormat:@"%@  ", m[@"pos"]]
+                    attributes:@{NSFontAttributeName: posFont,
+                                 NSForegroundColorAttributeName: NSColor.controlAccentColor,
+                                 NSParagraphStyleAttributeName: ps}]];
+            } else {
+                [body appendAttributedString:[[NSAttributedString alloc]
+                    initWithString:@"      "
+                    attributes:@{NSFontAttributeName: bodyFont,
+                                 NSParagraphStyleAttributeName: ps}]];
+            }
+            NSString *line = defs.count > 1
+                ? [NSString stringWithFormat:@"%lu. %@", (unsigned long)(j + 1), defs[j]]
+                : defs[j];
+            [body appendAttributedString:[[NSAttributedString alloc]
+                initWithString:line
+                attributes:@{NSFontAttributeName: bodyFont,
+                             NSForegroundColorAttributeName: NSColor.labelColor,
+                             NSParagraphStyleAttributeName: ps}]];
+        }
+    }
+    g_dict_body.attributedStringValue = body;
+    CGFloat bodyH = ceil([body boundingRectWithSize:NSMakeSize(364, 10000)
+        options:NSStringDrawingUsesLineFragmentOrigin].size.height);
+    CGFloat cardH = 34 + bodyH + 14; /* 头行 + 正文 + 上下内边距 */
+    cardH = MIN(MAX(cardH, 64), 220);
+    /* 先定卡高再排内部（头行贴顶、正文在其下） */
+    bt_dict_layout(cardH);
+    CGFloat w = g_dict_card.frame.size.width;
+    g_dict_word_label.frame = NSMakeRect(12, cardH - 30, 200, 20);
+    NSSize wordSize = [g_dict_word_label.stringValue sizeWithAttributes:
+        @{NSFontAttributeName: [NSFont boldSystemFontOfSize:14]}];
+    g_dict_phonetic_label.frame = NSMakeRect(12 + ceil(wordSize.width) + 8,
+        cardH - 28, w - ceil(wordSize.width) - 70, 18);
+    g_dict_speak_btn.frame = NSMakeRect(w - 38, cardH - 32, 26, 26);
+    g_dict_body.frame = NSMakeRect(12, 8, w - 24, cardH - 42);
+    bt_log_ns([NSString stringWithFormat:@"dict card word=%@ height=%.0f meanings=%lu",
+        g_dict_word, cardH, (unsigned long)meanings.count]);
+}
+
 static NSView *bt_build_popover_view(void) {
     NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 464)];
     NSString *title = @"BloodTrans 翻译";
@@ -812,13 +982,33 @@ static NSView *bt_build_popover_view(void) {
     g_cancel_btn.hidden = YES;
     [v addSubview:g_cancel_btn];
 
-    g_dict = bt_label(@"", NSMakeRect(16, 50, 388, 38), 12, NO,
+    g_dict_card = [[NSView alloc] initWithFrame:NSMakeRect(16, 50, 388, 0)];
+    g_dict_card.wantsLayer = YES;
+    g_dict_card.layer.backgroundColor = NSColor.controlBackgroundColor.CGColor;
+    g_dict_card.layer.borderColor = NSColor.separatorColor.CGColor;
+    g_dict_card.layer.borderWidth = 1;
+    g_dict_card.layer.cornerRadius = 8;
+    g_dict_word_label = bt_label(@"", NSMakeRect(12, 0, 200, 20), 14, YES, nil);
+    [g_dict_card addSubview:g_dict_word_label];
+    g_dict_phonetic_label = bt_label(@"", NSMakeRect(120, 0, 200, 18), 12, NO,
         NSColor.secondaryLabelColor);
-    g_dict.cell.wraps = YES;
-    g_dict.cell.lineBreakMode = NSLineBreakByWordWrapping;
-    g_dict.selectable = YES;
-    g_dict.hidden = YES;
-    [v addSubview:g_dict];
+    [g_dict_card addSubview:g_dict_phonetic_label];
+    g_dict_speak_btn = [[NSButton alloc] initWithFrame:NSMakeRect(350, 0, 26, 26)];
+    g_dict_speak_btn.image = [NSImage imageWithSystemSymbolName:@"speaker.wave.2"
+        accessibilityDescription:@"发音"];
+    g_dict_speak_btn.imagePosition = NSImageOnly;
+    g_dict_speak_btn.bordered = NO;
+    g_dict_speak_btn.toolTip = @"发音";
+    g_dict_speak_btn.target = g_target;
+    g_dict_speak_btn.action = @selector(speakClicked:);
+    [g_dict_card addSubview:g_dict_speak_btn];
+    g_dict_body = bt_label(@"", NSMakeRect(12, 8, 364, 40), 12, NO, nil);
+    g_dict_body.cell.wraps = YES;
+    g_dict_body.cell.lineBreakMode = NSLineBreakByWordWrapping;
+    g_dict_body.selectable = YES;
+    [g_dict_card addSubview:g_dict_body];
+    g_dict_card.hidden = YES;
+    [v addSubview:g_dict_card];
 
     g_status = bt_label(@"选引擎后点翻译（⌘⏎），或复制文本后按热键打开自动翻译。",
         NSMakeRect(16, 14, 388, 32), 12, NO, NSColor.secondaryLabelColor);
@@ -826,11 +1016,13 @@ static NSView *bt_build_popover_view(void) {
     g_status.cell.lineBreakMode = NSLineBreakByWordWrapping;
     [v addSubview:g_status];
 
+    g_main_view = v;
+    g_dict_shift = 0;
+    bt_dict_layout(0); /* 无卡基准高 426，不留空白 */
     g_engine_seg.target = g_target;
     g_engine_seg.action = @selector(segChanged:);
     g_dir_seg.target = g_target;
     g_dir_seg.action = @selector(segChanged:);
-    g_main_view = v;
     g_current_popover_view = v;
     return v;
 }
@@ -883,7 +1075,10 @@ static NSView *bt_build_history_view(void) {
 
 static void bt_set_popover_view(NSView *v) {
     g_current_popover_view = v;
-    if (g_popover) g_popover.contentViewController.view = v;
+    if (g_popover) {
+        g_popover.contentViewController.view = v;
+        g_popover.contentSize = v.frame.size;
+    }
 }
 static void bt_show_main_view(void) {
     if (!g_main_view) bt_build_popover_view();
@@ -930,7 +1125,7 @@ static void bt_show_popover(void) {
     if (!g_popover) {
         g_popover = [[NSPopover alloc] init];
         g_popover.behavior = NSPopoverBehaviorTransient;
-        g_popover.contentSize = NSMakeSize(420, 464);
+        g_popover.contentSize = NSMakeSize(420, 426);
         NSViewController *vc = [[NSViewController alloc] init];
         vc.view = bt_build_popover_view();
         g_popover.contentViewController = vc;
@@ -1348,7 +1543,7 @@ static int bt_selftest_history_ui(NSString *mainPath, NSString *historyPath) {
     g_engine_seg.selectedSegment = 0;
     g_output.string = @"The weather is nice today; let's take a walk in the park.";
     g_status.stringValue = @"Bing · 中→英 · 42 ms";
-    BOOL main_ok = main.frame.size.height == 464 &&
+    BOOL main_ok = main.frame.size.height == 426 &&
         !bt_view_contains_class(main, NSTableView.class) &&
         g_history_btn.image != nil &&
         [g_history_btn.toolTip isEqualToString:@"历史记录"] &&
@@ -1715,6 +1910,34 @@ static int bt_selftest(NSArray<NSString *> *args) {
         printf("CLIPBOARD done fails=%d\n", fails);
         return fails ? 1 : 0;
     }
+    if ([mode isEqualToString:@"--selftest-dict-ui"] && args.count >= 3) {
+        NSView *v = bt_build_popover_view();
+        g_engine_seg.selectedSegment = 0;
+        g_dir_seg.selectedSegment = 2;
+        g_input.string = args[1];
+        g_hint.hidden = YES;
+        g_stash_text = args[1];
+        int target = g_done_count + 1;
+        bt_app_execute(1, 1);
+        bt_pump_until_done(target, 25);
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:15];
+        while (g_dict_card.hidden && deadline.timeIntervalSinceNow > 0) bt_pump_brief();
+        bt_pump_brief();
+        BOOL wrote = bt_render_png(v, args[2]);
+        printf("DICT-UI text=%s output=%s height=%.0f card_hidden=%d card_h=%.0f word=%s phonetic=%s body=%s wrote=%d\n",
+            args[1].UTF8String, (g_output.string ?: @"").UTF8String,
+            v.frame.size.height, g_dict_card.hidden,
+            g_dict_card.frame.size.height,
+            (g_dict_word_label.stringValue ?: @"").UTF8String,
+            (g_dict_phonetic_label.stringValue ?: @"").UTF8String,
+            (g_dict_body.stringValue ?: @"").UTF8String, wrote);
+        if (!g_dict_card.hidden) {
+            [g_dict_speak_btn performClick:nil];
+            bt_pump_brief();
+            printf("DICT-UI speak-clicked word=%s\n", (g_dict_word ?: @"").UTF8String);
+        }
+        return wrote ? 0 : 1;
+    }
     if ([mode isEqualToString:@"--selftest-dict"]) {
         int fails = 0;
         BOOL word_ok = bt_is_single_english_word(@"serendipity") &&
@@ -1725,17 +1948,20 @@ static int bt_selftest(NSArray<NSString *> *args) {
         printf("DICT word-detect %s (sentence-no-request by gate)\n",
             word_ok ? "PASS" : "FAIL");
         if (!word_ok) fails++;
-        __block NSString *dict = nil;
+        __block NSDictionary *card = nil;
         __block BOOL dict_done = NO;
-        bt_fetch_dictionary(@"serendipity", ^(NSString *t) {
-            dict = t; dict_done = YES;
+        bt_fetch_dictionary(@"serendipity", ^(NSDictionary *c) {
+            card = c; dict_done = YES;
         });
         NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
         while (!dict_done && deadline.timeIntervalSinceNow > 0) bt_pump_brief();
-        BOOL dict_ok = dict.length > 0 &&
-            ([dict containsString:@"/"] || [dict containsString:@"noun"]);
-        printf("DICT serendipity %s text=%s\n", dict_ok ? "PASS" : "FAIL",
-            (dict ?: @"(nil)").UTF8String);
+        BOOL dict_ok = card && [card[@"phonetic"] length] > 0 &&
+            [card[@"meanings"] count] > 0 &&
+            [card[@"meanings"][0][@"pos"] isEqualToString:@"n."];
+        printf("DICT serendipity %s phonetic=%s meanings=%s\n",
+            dict_ok ? "PASS" : "FAIL",
+            [(NSString *)(card[@"phonetic"] ?: @"(nil)") UTF8String],
+            ([card[@"meanings"] description] ?: @"(nil)").UTF8String);
         if (!dict_ok) fails++;
         printf("DICT done fails=%d\n", fails);
         return fails ? 1 : 0;
