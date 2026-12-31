@@ -1,10 +1,11 @@
 # BloodTrans — Blood 菜单栏翻译小工具
 
 菜单栏点开弹窗，一个输入框查词/查句，选引擎出译文，一键复制。
+设置入口是弹窗标题「BloodTrans 翻译」后面的齿轮图标，历史入口是齿轮旁的时钟图标（弹窗内二级页，20 条点选回填、底部清空）。
 无划词，无 Dock 图标，不申请任何系统权限（热键走 Carbon，不需 TCC）。
 全局热键默认 ⌃⌥D 唤出/关闭弹窗（设置可改键）；打开弹窗自动填入
 剪贴板并翻译（设置可关）；单个英文单词附音标+词性释义
-（dictionaryapi.dev 免费无 key）；最近 20 条历史记录点选回填；
+（dictionaryapi.dev 免费无 key）；
 记住上次引擎与方向；设置含开机启动开关（SMAppService）。
 
 ## 引擎
@@ -61,6 +62,7 @@ $BIN --selftest-hotkey                     # 热键注册+toggle 开/关弹窗
 $BIN --selftest-clipboard                  # 剪贴板自动填入+译（Bing）+同内容不重译
 $BIN --selftest-dict                       # 单词模式 serendipity 音标释义
 $BIN --selftest-history                    # 历史写入/去重/回填/清空（Bing）
+$BIN --selftest-history-ui /tmp/main.png /tmp/history.png  # 主页无列表+二级页20条截图/返回/回填/清空
 $BIN --selftest-memory                     # 引擎/方向记忆恢复
 $BIN --selftest-default-engine             # 两档引擎/默认 Bing/旧 Apple 迁移/Bing 实译
 $BIN --selftest-translate 0 2 "你好"        # 引擎 0/1/2，方向 1 英→中 2 中→英

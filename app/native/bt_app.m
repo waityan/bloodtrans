@@ -70,6 +70,16 @@ static NSSegmentedControl *g_engine_seg = nil;
 static NSSegmentedControl *g_dir_seg = nil;
 static NSButton *g_translate_btn = nil;
 static NSButton *g_copy_btn = nil;
+static NSTextField *g_title_label = nil;
+static NSButton *g_settings_btn = nil;
+static NSButton *g_history_btn = nil;
+static NSView *g_main_view = nil;
+static NSView *g_history_view = nil;
+static NSView *g_current_popover_view = nil;
+static NSButton *g_history_back_btn = nil;
+static NSButton *g_history_clear_btn = nil;
+static NSTextField *g_history_count_label = nil;
+static NSTextField *g_history_empty_label = nil;
 static NSButton *g_download_btn = nil;
 static NSButton *g_cancel_btn = nil;
 static NSWindow *g_settings_win = nil;
@@ -87,6 +97,8 @@ static EventHotKeyRef g_hotkey_ref = NULL;
 static BOOL g_hotkey_recording = NO;
 static id g_hotkey_monitor = nil;
 static void bt_show_popover(void);
+static void bt_show_main_view(void);
+static void bt_show_history_view(void);
 static void bt_history_reload_table(void);
 static void bt_history_add(NSString *text, int engine);
 static void bt_history_load(void);
@@ -452,7 +464,13 @@ static void bt_history_clear(void) {
     bt_history_reload_table();
 }
 static void bt_history_reload_table(void) {
+    bt_history_load();
     if (g_history_table) [g_history_table reloadData];
+    if (g_history_count_label)
+        g_history_count_label.stringValue =
+            [NSString stringWithFormat:@"%lu 条", (unsigned long)g_history.count];
+    if (g_history_empty_label)
+        g_history_empty_label.hidden = g_history.count > 0;
 }
 
 /* ================= 单词词典（dictionaryapi.dev 免费无 key） ================= */
@@ -575,6 +593,9 @@ static OSStatus bt_register_hotkey(UInt32 code, UInt32 mods) {
 @interface BTTarget : NSObject
 - (void)translateClicked:(id)sender;
 - (void)historyClicked:(id)sender;
+- (void)historyPageClicked:(id)sender;
+- (void)historyBackClicked:(id)sender;
+- (void)clearHistory:(id)sender;
 - (void)settingsClicked:(id)sender;
 - (void)statusClicked:(id)sender;
 - (void)menuAction:(NSMenuItem *)sender;
@@ -601,7 +622,7 @@ static BTTarget *g_target = nil;
     NSDictionary *e = g_history[row];
     NSString *text = [e[@"text"] stringByReplacingOccurrencesOfString:@"\n"
         withString:@" "];
-    if (text.length > 34) text = [[text substringToIndex:34]
+    if (text.length > 26) text = [[text substringToIndex:26]
         stringByAppendingString:@"…"];
     NSDateFormatter *f = [[NSDateFormatter alloc] init];
     f.dateFormat = @"MM-dd HH:mm";
@@ -617,10 +638,19 @@ static BTTarget *g_target = nil;
     bt_history_load();
     if (row < 0 || row >= (NSInteger)g_history.count) return;
     NSDictionary *e = g_history[row];
+    bt_show_main_view();
     g_input.string = e[@"text"] ?: @"";
     g_hint.hidden = g_input.string.length > 0;
     g_engine_seg.selectedSegment = bt_engine_to_seg([e[@"engine"] intValue]);
     [self translateClicked:nil];
+}
+- (void)historyPageClicked:(id)sender {
+    (void)sender;
+    bt_show_history_view();
+}
+- (void)historyBackClicked:(id)sender {
+    (void)sender;
+    bt_show_main_view();
 }
 - (void)translateClicked:(id)sender {
     (void)sender;
@@ -713,9 +743,34 @@ static NSButton *bt_button(NSString *title, NSRect r, SEL action) {
 }
 
 static NSView *bt_build_popover_view(void) {
-    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 580)];
-    [v addSubview:bt_label(@"BloodTrans 翻译", NSMakeRect(16, 544, 180, 22), 15, YES, nil)];
-    g_dir_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(212, 542, 192, 24)];
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 464)];
+    NSString *title = @"BloodTrans 翻译";
+    NSSize titleSize = [title sizeWithAttributes:
+        @{NSFontAttributeName: [NSFont boldSystemFontOfSize:15]}];
+    CGFloat titleWidth = ceil(titleSize.width) + 10; /* NSTextField cell 内边距 */
+    g_title_label = bt_label(title, NSMakeRect(16, 428, titleWidth, 22), 15, YES, nil);
+    [v addSubview:g_title_label];
+    g_settings_btn = [[NSButton alloc] initWithFrame:
+        NSMakeRect(16 + titleWidth + 6, 425, 26, 26)];
+    g_settings_btn.image = [NSImage imageWithSystemSymbolName:@"gearshape"
+        accessibilityDescription:@"设置"];
+    g_settings_btn.imagePosition = NSImageOnly;
+    g_settings_btn.bordered = NO;
+    g_settings_btn.toolTip = @"设置";
+    g_settings_btn.target = g_target;
+    g_settings_btn.action = @selector(settingsClicked:);
+    [v addSubview:g_settings_btn];
+    g_history_btn = [[NSButton alloc] initWithFrame:
+        NSMakeRect(16 + titleWidth + 34, 425, 26, 26)];
+    g_history_btn.image = [NSImage imageWithSystemSymbolName:@"clock.arrow.circlepath"
+        accessibilityDescription:@"历史记录"];
+    g_history_btn.imagePosition = NSImageOnly;
+    g_history_btn.bordered = NO;
+    g_history_btn.toolTip = @"历史记录";
+    g_history_btn.target = g_target;
+    g_history_btn.action = @selector(historyPageClicked:);
+    [v addSubview:g_history_btn];
+    g_dir_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(212, 426, 192, 24)];
     g_dir_seg.segmentCount = 3;
     [g_dir_seg setLabel:@"自动" forSegment:0];
     [g_dir_seg setLabel:@"中→英" forSegment:1];
@@ -724,10 +779,10 @@ static NSView *bt_build_popover_view(void) {
         [[NSUserDefaults standardUserDefaults] integerForKey:@"bt_dir_mode"];
     [v addSubview:g_dir_seg];
 
-    [v addSubview:bt_label(@"输入（查词 / 查句）", NSMakeRect(16, 520, 200, 18), 11, NO,
+    [v addSubview:bt_label(@"输入（查词 / 查句）", NSMakeRect(16, 404, 200, 18), 11, NO,
         NSColor.secondaryLabelColor)];
-    [v addSubview:bt_text_scroll(NSMakeRect(16, 412, 388, 104), YES, &g_input)];
-    g_hint = bt_label(@"粘贴或输入中文 / 英文…", NSMakeRect(24, 484, 300, 20), 14, NO,
+    [v addSubview:bt_text_scroll(NSMakeRect(16, 296, 388, 104), YES, &g_input)];
+    g_hint = bt_label(@"粘贴或输入中文 / 英文…", NSMakeRect(24, 368, 300, 20), 14, NO,
         NSColor.placeholderTextColor);
     [v addSubview:g_hint];
     [[NSNotificationCenter defaultCenter] addObserverForName:NSTextDidChangeNotification
@@ -735,30 +790,29 @@ static NSView *bt_build_popover_view(void) {
             (void)n; g_hint.hidden = g_input.string.length > 0;
         }];
 
-    g_engine_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(16, 376, 180, 26)];
+    g_engine_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(16, 260, 180, 26)];
     g_engine_seg.segmentCount = 2;
     [g_engine_seg setLabel:@"Bing" forSegment:0];
     [g_engine_seg setLabel:@"大模型" forSegment:1];
     g_engine_seg.selectedSegment = bt_engine_to_seg(bt_saved_engine());
     [v addSubview:g_engine_seg];
-    g_translate_btn = bt_button(@"翻译 ⌘⏎", NSMakeRect(292, 374, 112, 28),
+    g_translate_btn = bt_button(@"翻译 ⌘⏎", NSMakeRect(292, 258, 112, 28),
         @selector(translateClicked:));
     g_translate_btn.keyEquivalent = @"\r";
     g_translate_btn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     [v addSubview:g_translate_btn];
 
-    [v addSubview:bt_label(@"译文", NSMakeRect(16, 352, 200, 18), 11, NO,
+    [v addSubview:bt_label(@"译文", NSMakeRect(16, 236, 200, 18), 11, NO,
         NSColor.secondaryLabelColor)];
-    [v addSubview:bt_text_scroll(NSMakeRect(16, 244, 388, 104), NO, &g_output)];
+    [v addSubview:bt_text_scroll(NSMakeRect(16, 128, 388, 104), NO, &g_output)];
 
-    g_copy_btn = bt_button(@"复制译文", NSMakeRect(16, 208, 92, 26), @selector(copyClicked:));
+    g_copy_btn = bt_button(@"复制译文", NSMakeRect(16, 92, 92, 26), @selector(copyClicked:));
     [v addSubview:g_copy_btn];
-    [v addSubview:bt_button(@"设置", NSMakeRect(116, 208, 64, 26), @selector(settingsClicked:))];
-    g_cancel_btn = bt_button(@"取消", NSMakeRect(340, 208, 64, 26), @selector(cancelClicked:));
+    g_cancel_btn = bt_button(@"取消", NSMakeRect(340, 92, 64, 26), @selector(cancelClicked:));
     g_cancel_btn.hidden = YES;
     [v addSubview:g_cancel_btn];
 
-    g_dict = bt_label(@"", NSMakeRect(16, 166, 388, 38), 12, NO,
+    g_dict = bt_label(@"", NSMakeRect(16, 50, 388, 38), 12, NO,
         NSColor.secondaryLabelColor);
     g_dict.cell.wraps = YES;
     g_dict.cell.lineBreakMode = NSLineBreakByWordWrapping;
@@ -767,14 +821,37 @@ static NSView *bt_build_popover_view(void) {
     [v addSubview:g_dict];
 
     g_status = bt_label(@"选引擎后点翻译（⌘⏎），或复制文本后按热键打开自动翻译。",
-        NSMakeRect(16, 140, 388, 24), 12, NO, NSColor.secondaryLabelColor);
+        NSMakeRect(16, 14, 388, 32), 12, NO, NSColor.secondaryLabelColor);
     g_status.cell.wraps = YES;
     g_status.cell.lineBreakMode = NSLineBreakByWordWrapping;
     [v addSubview:g_status];
 
-    [v addSubview:bt_label(@"历史记录（点一条回填并翻译）",
-        NSMakeRect(16, 116, 260, 18), 11, NO, NSColor.secondaryLabelColor)];
-    NSScrollView *hsv = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 16, 388, 96)];
+    g_engine_seg.target = g_target;
+    g_engine_seg.action = @selector(segChanged:);
+    g_dir_seg.target = g_target;
+    g_dir_seg.action = @selector(segChanged:);
+    g_main_view = v;
+    g_current_popover_view = v;
+    return v;
+}
+
+static NSView *bt_build_history_view(void) {
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 464)];
+    g_history_back_btn = bt_button(@"返回", NSMakeRect(16, 424, 72, 28),
+        @selector(historyBackClicked:));
+    g_history_back_btn.image = [NSImage imageWithSystemSymbolName:@"chevron.left"
+        accessibilityDescription:@"返回"];
+    g_history_back_btn.imagePosition = NSImageLeft;
+    [v addSubview:g_history_back_btn];
+    [v addSubview:bt_label(@"历史记录", NSMakeRect(98, 428, 180, 22), 15, YES, nil)];
+    g_history_count_label = bt_label(@"", NSMakeRect(304, 430, 100, 18), 11, NO,
+        NSColor.secondaryLabelColor);
+    g_history_count_label.alignment = NSTextAlignmentRight;
+    [v addSubview:g_history_count_label];
+    [v addSubview:bt_label(@"点一条回主页面回填并翻译",
+        NSMakeRect(16, 404, 260, 18), 11, NO, NSColor.secondaryLabelColor)];
+
+    NSScrollView *hsv = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 56, 388, 340)];
     hsv.hasVerticalScroller = YES;
     hsv.borderType = NSBezelBorder;
     g_history_table = [[NSTableView alloc] initWithFrame:hsv.bounds];
@@ -783,21 +860,49 @@ static NSView *bt_build_popover_view(void) {
     col.title = @"";
     [g_history_table addTableColumn:col];
     g_history_table.headerView = nil;
-    g_history_table.rowHeight = 18;
+    g_history_table.rowHeight = 17;
+    g_history_table.intercellSpacing = NSMakeSize(3, 0);
     g_history_table.dataSource = (id<NSTableViewDataSource>)g_target;
     g_history_table.delegate = (id<NSTableViewDelegate>)g_target;
     g_history_table.target = g_target;
     g_history_table.action = @selector(historyClicked:);
     hsv.documentView = g_history_table;
     [v addSubview:hsv];
-    bt_history_load();
-    [g_history_table reloadData];
+    g_history_empty_label = bt_label(@"暂无历史记录",
+        NSMakeRect(16, 210, 388, 22), 13, NO, NSColor.secondaryLabelColor);
+    g_history_empty_label.alignment = NSTextAlignmentCenter;
+    [v addSubview:g_history_empty_label];
 
-    g_engine_seg.target = g_target;
-    g_engine_seg.action = @selector(segChanged:);
-    g_dir_seg.target = g_target;
-    g_dir_seg.action = @selector(segChanged:);
+    g_history_clear_btn = bt_button(@"清空历史", NSMakeRect(16, 16, 92, 28),
+        @selector(clearHistory:));
+    [v addSubview:g_history_clear_btn];
+    g_history_view = v;
+    bt_history_reload_table();
     return v;
+}
+
+static void bt_set_popover_view(NSView *v) {
+    g_current_popover_view = v;
+    if (g_popover) g_popover.contentViewController.view = v;
+}
+static void bt_show_main_view(void) {
+    if (!g_main_view) bt_build_popover_view();
+    bt_set_popover_view(g_main_view);
+    if (g_popover.shown) {
+        NSWindow *win = g_main_view.window;
+        [win makeKeyAndOrderFront:nil];
+        [win makeFirstResponder:g_input];
+    }
+}
+static void bt_show_history_view(void) {
+    if (!g_history_view) bt_build_history_view();
+    bt_history_reload_table();
+    bt_set_popover_view(g_history_view);
+    if (g_popover.shown) {
+        NSWindow *win = g_history_view.window;
+        [win makeKeyAndOrderFront:nil];
+        [win makeFirstResponder:g_history_table];
+    }
 }
 
 __attribute__((unused)) static void bt_check_apple_status(void) {
@@ -825,12 +930,13 @@ static void bt_show_popover(void) {
     if (!g_popover) {
         g_popover = [[NSPopover alloc] init];
         g_popover.behavior = NSPopoverBehaviorTransient;
-        g_popover.contentSize = NSMakeSize(420, 580);
+        g_popover.contentSize = NSMakeSize(420, 464);
         NSViewController *vc = [[NSViewController alloc] init];
         vc.view = bt_build_popover_view();
         g_popover.contentViewController = vc;
     }
     if (g_popover.shown) { [g_popover close]; return; }
+    bt_show_main_view(); /* 每次打开都回主页面 */
     [NSApp activateIgnoringOtherApps:YES];
     NSButton *btn = g_status_item.button;
     [g_popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
@@ -1206,6 +1312,109 @@ static void bt_selftest_drain(void) {
         bt_app_execute(engine, dir);
     }
 }
+static BOOL bt_render_png(NSView *v, NSString *path) {
+    NSRect r = v.bounds;
+    NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:r];
+    [v cacheDisplayInRect:r toBitmapImageRep:rep];
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    BOOL wrote = [png writeToFile:path atomically:YES];
+    printf("RENDER path=%s bytes=%lu ok=%d\n", path.UTF8String,
+        (unsigned long)png.length, wrote);
+    return wrote;
+}
+static BOOL bt_view_contains_class(NSView *v, Class cls) {
+    if ([v isKindOfClass:cls]) return YES;
+    for (NSView *sub in v.subviews)
+        if (bt_view_contains_class(sub, cls)) return YES;
+    return NO;
+}
+static int bt_selftest_history_ui(NSString *mainPath, NSString *historyPath) {
+    int fails = 0;
+    NSData *backup = [NSData dataWithContentsOfFile:bt_history_path()];
+    /* 种子 20 条（测后恢复用户历史） */
+    g_history = [NSMutableArray array];
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    for (int i = 0; i < 20; i++) {
+        NSString *text = i == 0 ? @"Knowledge is power."
+            : [NSString stringWithFormat:@"History sample %02d for the secondary page.", i + 1];
+        [g_history addObject:@{@"text": text, @"engine": @(i % 2 ? 2 : 1),
+            @"ts": @(now - i * 3600)}];
+    }
+    bt_history_save();
+
+    NSView *main = bt_build_popover_view();
+    g_input.string = @"今天天气很好，我们去公园散步。";
+    g_hint.hidden = YES;
+    g_engine_seg.selectedSegment = 0;
+    g_output.string = @"The weather is nice today; let's take a walk in the park.";
+    g_status.stringValue = @"Bing · 中→英 · 42 ms";
+    BOOL main_ok = main.frame.size.height == 464 &&
+        !bt_view_contains_class(main, NSTableView.class) &&
+        g_history_btn.image != nil &&
+        [g_history_btn.toolTip isEqualToString:@"历史记录"] &&
+        g_history_btn.frame.origin.x > NSMaxX(g_settings_btn.frame) &&
+        fabs(NSMidY(g_history_btn.frame) - NSMidY(g_title_label.frame)) <= 2;
+    printf("HISTORY-UI main-no-list-clock %s height=%.0f clock_x=%.0f gear_max_x=%.0f\n",
+        main_ok ? "PASS" : "FAIL", main.frame.size.height,
+        g_history_btn.frame.origin.x, NSMaxX(g_settings_btn.frame));
+    if (!main_ok) fails++;
+    if (!bt_render_png(main, mainPath)) fails++;
+
+    [g_history_btn performClick:nil];
+    bt_pump_brief();
+    BOOL page_ok = g_current_popover_view == g_history_view &&
+        g_history_table.numberOfRows == 20 &&
+        [g_history_count_label.stringValue isEqualToString:@"20 条"];
+    printf("HISTORY-UI open-secondary-20-rows %s rows=%ld count=%s\n",
+        page_ok ? "PASS" : "FAIL", (long)g_history_table.numberOfRows,
+        g_history_count_label.stringValue.UTF8String);
+    if (!page_ok) fails++;
+    if (!bt_render_png(g_history_view, historyPath)) fails++;
+
+    [g_history_back_btn performClick:nil];
+    bt_pump_brief();
+    BOOL back_ok = g_current_popover_view == g_main_view;
+    printf("HISTORY-UI back-to-main %s\n", back_ok ? "PASS" : "FAIL");
+    if (!back_ok) fails++;
+
+    [g_history_btn performClick:nil];
+    [g_history_table selectRowIndexes:[NSIndexSet indexSetWithIndex:0]
+        byExtendingSelection:NO];
+    int target = g_done_count + 1;
+    [g_target historyClicked:nil];
+    bt_selftest_drain();
+    bt_pump_until_done(target, 25);
+    BOOL refill_ok = g_current_popover_view == g_main_view &&
+        [g_input.string isEqualToString:@"Knowledge is power."] &&
+        g_output.string.length > 0 &&
+        ![g_output.string isEqualToString:g_input.string];
+    printf("HISTORY-UI click-refill-translate %s input=%s output=%s\n",
+        refill_ok ? "PASS" : "FAIL", g_input.string.UTF8String,
+        g_output.string.UTF8String);
+    if (!refill_ok) fails++;
+
+    [g_history_btn performClick:nil];
+    [g_history_clear_btn performClick:nil];
+    bt_pump_brief();
+    NSData *cleared = [NSData dataWithContentsOfFile:bt_history_path()];
+    id clearedJson = cleared ? [NSJSONSerialization JSONObjectWithData:cleared
+        options:0 error:nil] : nil;
+    BOOL clear_ok = g_history.count == 0 &&
+        g_history_table.numberOfRows == 0 &&
+        [clearedJson isKindOfClass:NSArray.class] && [clearedJson count] == 0 &&
+        !g_history_empty_label.hidden;
+    printf("HISTORY-UI clear-button %s count=%lu\n",
+        clear_ok ? "PASS" : "FAIL", (unsigned long)g_history.count);
+    if (!clear_ok) fails++;
+
+    if (backup) [backup writeToFile:bt_history_path() atomically:YES];
+    else [[NSFileManager defaultManager] removeItemAtPath:bt_history_path() error:nil];
+    g_history = nil;
+    bt_history_reload_table();
+    bt_show_main_view();
+    printf("HISTORY-UI done fails=%d\n", fails);
+    return fails ? 1 : 0;
+}
 static int bt_selftest_paste(void) {
     int fails = 0;
     NSString *savedPB = [NSPasteboard.generalPasteboard
@@ -1225,7 +1434,7 @@ static int bt_selftest_paste(void) {
 
     /* 弹窗输入框 ⌘V / ⌘X / ⌘Z，译文区 ⌘A+⌘C */
     NSView *v = bt_build_popover_view();
-    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(-3000, -3000, 420, 492)
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(-3000, -3000, 420, 464)
         styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     win.contentView = v;
     win.releasedWhenClosed = NO;
@@ -1361,6 +1570,29 @@ static int bt_selftest(NSArray<NSString *> *args) {
         NSString *pb = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
         BOOL copy_ok = [pb isEqualToString:g_output.string];
         printf("COPY ok=%d\n", copy_ok);
+        /* 设置齿轮紧跟标题同行，底部不再有文字「设置」按钮 */
+        BOOL bottom_settings_found = NO;
+        NSMutableArray<NSView *> *stack = [NSMutableArray arrayWithObject:v];
+        while (stack.count) {
+            NSView *cur = stack.lastObject;
+            [stack removeLastObject];
+            if ([cur isKindOfClass:NSButton.class] &&
+                [((NSButton *)cur).title isEqualToString:@"设置"])
+                bottom_settings_found = YES;
+            [stack addObjectsFromArray:cur.subviews];
+        }
+        BOOL gear_layout_ok = g_settings_btn != nil &&
+            g_settings_btn.image != nil &&
+            [g_settings_btn.toolTip isEqualToString:@"设置"] &&
+            g_settings_btn.frame.origin.x >= NSMaxX(g_title_label.frame) &&
+            g_settings_btn.frame.origin.x - NSMaxX(g_title_label.frame) <= 8 &&
+            fabs(NSMidY(g_settings_btn.frame) - NSMidY(g_title_label.frame)) <= 2 &&
+            !bottom_settings_found;
+        printf("SETTINGS-GEAR layout %s title_max_x=%.0f gear_x=%.0f tooltip=%s bottom_text_button=%d\n",
+            gear_layout_ok ? "PASS" : "FAIL", NSMaxX(g_title_label.frame),
+            g_settings_btn.frame.origin.x,
+            (g_settings_btn.toolTip ?: @"-").UTF8String,
+            bottom_settings_found);
         /* 离屏渲染 PNG */
         NSRect r = v.bounds;
         NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:r];
@@ -1369,10 +1601,23 @@ static int bt_selftest(NSArray<NSString *> *args) {
         BOOL wrote = [png writeToFile:args[1] atomically:YES];
         printf("RENDER path=%s bytes=%lu ok=%d\n", args[1].UTF8String,
             (unsigned long)png.length, wrote);
-        return (ime_ok && copy_ok && wrote) ? 0 : 1;
+        /* 齿轮点击打开现有设置窗 */
+        [g_settings_btn performClick:nil];
+        bt_pump_brief();
+        BOOL gear_click_ok = g_settings_win != nil && g_settings_win.isVisible;
+        printf("SETTINGS-GEAR click-open-settings %s visible=%d\n",
+            gear_click_ok ? "PASS" : "FAIL", g_settings_win.isVisible);
+        if (g_settings_win) {
+            [g_settings_win setFrameOrigin:NSMakePoint(-3000, -3000)];
+            [g_settings_win close];
+        }
+        return (ime_ok && copy_ok && gear_layout_ok && wrote && gear_click_ok) ? 0 : 1;
     }
     if ([mode isEqualToString:@"--selftest-paste"]) {
         return bt_selftest_paste();
+    }
+    if ([mode isEqualToString:@"--selftest-history-ui"] && args.count >= 3) {
+        return bt_selftest_history_ui(args[1], args[2]);
     }
     if ([mode isEqualToString:@"--selftest-hotkey"]) {
         int fails = 0;
@@ -1500,6 +1745,7 @@ static int bt_selftest(NSArray<NSString *> *args) {
         NSData *backup = [NSData dataWithContentsOfFile:bt_history_path()];
         NSView *v = bt_build_popover_view();
         (void)v;
+        bt_build_history_view();
         bt_history_clear();
         g_engine_seg.selectedSegment = 0; /* Bing */
         g_dir_seg.selectedSegment = 0;
@@ -1534,7 +1780,8 @@ static int bt_selftest(NSArray<NSString *> *args) {
         [g_target historyClicked:nil];
         bt_selftest_drain();
         bt_pump_until_done(target, 25);
-        BOOL refill_ok = [g_input.string isEqualToString:@"History test alpha."] &&
+        BOOL refill_ok = g_current_popover_view == g_main_view &&
+            [g_input.string isEqualToString:@"History test alpha."] &&
             g_output.string.length > 0;
         printf("HISTORY click-refill-translate %s input=%s output=%s\n",
             refill_ok ? "PASS" : "FAIL", g_input.string.UTF8String,
