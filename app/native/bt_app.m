@@ -8,6 +8,8 @@
  */
 #import <AppKit/AppKit.h>
 #import <Security/Security.h>
+#import <ServiceManagement/ServiceManagement.h>
+#import <Carbon/Carbon.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -75,6 +77,22 @@ static NSTextField *g_set_base = nil;
 static NSTextField *g_set_model = nil;
 static NSSecureTextField *g_set_key = nil;
 static NSTextField *g_set_status = nil;
+static NSButton *g_login_check = nil;
+static NSButton *g_autoclip_check = nil;
+static NSButton *g_hotkey_btn = nil;
+static NSTextField *g_dict = nil;
+static NSTableView *g_history_table = nil;
+static NSMutableArray<NSDictionary *> *g_history = nil;
+static EventHotKeyRef g_hotkey_ref = NULL;
+static BOOL g_hotkey_recording = NO;
+static id g_hotkey_monitor = nil;
+static void bt_show_popover(void);
+static void bt_history_reload_table(void);
+static void bt_history_add(NSString *text, int engine);
+static void bt_history_load(void);
+static void bt_history_clear(void);
+static BOOL bt_is_single_english_word(NSString *text);
+static void bt_fetch_dictionary(NSString *word, void (^done)(NSString *text));
 static NSString *g_stash_text = @"";
 static int g_flight_token = 0;
 static id g_current_task = nil; /* NSURLSessionDataTask 或 NSTask */
@@ -142,6 +160,21 @@ static NSString *bt_engine_name(int e) {
     return e == 0 ? @"Apple 本地" : (e == 1 ? @"Bing" : @"大模型");
 }
 static NSString *bt_dir_name(int d) { return d == 2 ? @"中→英" : @"英→中"; }
+/* UI 只暴露 Bing/大模型两档（2026-12-31 用户定：Apple 语言包占硬盘不用）。
+ * 内部引擎 id 不变：0 Apple（休眠）/1 Bing/2 大模型；seg 0=Bing、1=大模型。
+ * 旧默认存的 Apple(0) 迁移为 Bing。 */
+static int bt_seg_to_engine(NSInteger seg) { return seg == 1 ? 2 : 1; }
+static NSInteger bt_engine_to_seg(int engine) { return engine == 2 ? 1 : 0; }
+static int bt_saved_engine(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if (![d objectForKey:@"bt_engine"]) return 1; /* 默认 Bing */
+    NSInteger e = [d integerForKey:@"bt_engine"];
+    if (e != 1 && e != 2) { /* Apple 旧值迁移 */
+        [d setInteger:1 forKey:@"bt_engine"];
+        return 1;
+    }
+    return (int)e;
+}
 
 static NSString *bt_helper_path(void) {
     NSString *env = NSProcessInfo.processInfo.environment[@"BT_HELPER_PATH"];
@@ -357,14 +390,191 @@ void bt_app_execute(int32_t engine, int32_t direction) {
             if (g_output) g_output.string = result;
             bt_set_status([NSString stringWithFormat:@"%@ · %@ · %.0f ms",
                 bt_engine_name(engine), bt_dir_name(direction), ms]);
+            bt_history_add(text, engine);
+            if (g_dict) { g_dict.stringValue = @""; g_dict.hidden = YES; }
+            if (bt_is_single_english_word(text)) {
+                bt_fetch_dictionary(text, ^(NSString *dict) {
+                    if (token != g_flight_token || !dict.length || !g_dict) return;
+                    g_dict.stringValue = dict;
+                    g_dict.hidden = NO;
+                });
+            }
         } else {
             bt_set_status(error ?: @"翻译失败");
         }
     });
 }
 
+/* ================= 历史记录 ================= */
+static NSString *bt_history_path(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:
+        @"Library/Application Support/BloodTrans"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:@"history.json"];
+}
+static void bt_history_load(void) {
+    if (g_history) return;
+    g_history = [NSMutableArray array];
+    NSData *d = [NSData dataWithContentsOfFile:bt_history_path()];
+    if (!d) return;
+    id json = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if ([json isKindOfClass:NSArray.class]) {
+        for (id e in json)
+            if ([e isKindOfClass:NSDictionary.class] && e[@"text"])
+                [g_history addObject:e];
+    }
+    while (g_history.count > 20) [g_history removeLastObject];
+}
+static void bt_history_save(void) {
+    NSData *d = [NSJSONSerialization dataWithJSONObject:g_history ?: @[]
+        options:NSJSONWritingPrettyPrinted error:nil];
+    [d writeToFile:bt_history_path() atomically:YES];
+}
+static void bt_history_add(NSString *text, int engine) {
+    bt_history_load();
+    NSString *t = [text stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!t.length) return;
+    for (NSInteger i = (NSInteger)g_history.count - 1; i >= 0; i--)
+        if ([g_history[i][@"text"] isEqualToString:t])
+            [g_history removeObjectAtIndex:i];
+    [g_history insertObject:@{@"text": t, @"engine": @(engine),
+        @"ts": @([NSDate date].timeIntervalSince1970)} atIndex:0];
+    while (g_history.count > 20) [g_history removeLastObject];
+    bt_history_save();
+    bt_history_reload_table();
+}
+static void bt_history_clear(void) {
+    bt_history_load();
+    [g_history removeAllObjects];
+    bt_history_save();
+    bt_history_reload_table();
+}
+static void bt_history_reload_table(void) {
+    if (g_history_table) [g_history_table reloadData];
+}
+
+/* ================= 单词词典（dictionaryapi.dev 免费无 key） ================= */
+static BOOL bt_is_single_english_word(NSString *text) {
+    NSString *t = [text stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (t.length < 1 || t.length > 40) return NO;
+    for (NSUInteger i = 0; i < t.length; i++) {
+        unichar c = [t characterAtIndex:i];
+        BOOL letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+        if (!letter && c != '-' && c != '\'') return NO;
+        if (i == 0 && !letter) return NO;
+    }
+    return YES;
+}
+static void bt_fetch_dictionary(NSString *word, void (^done)(NSString *text)) {
+    NSString *enc = [word.lowercaseString
+        stringByAddingPercentEncodingWithAllowedCharacters:
+            NSCharacterSet.URLPathAllowedCharacterSet];
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+        @"https://api.dictionaryapi.dev/api/v2/entries/en/%@", enc]];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.timeoutInterval = 10;
+    [[NSURLSession.sharedSession dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error || [(NSHTTPURLResponse *)resp statusCode] != 200 || !data) {
+                    done(nil); return;
+                }
+                id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if (![json isKindOfClass:NSArray.class] || ![json count]) { done(nil); return; }
+                NSDictionary *entry = json[0];
+                NSString *phonetic = entry[@"phonetic"];
+                if (![phonetic isKindOfClass:NSString.class] || !phonetic.length) {
+                    for (NSDictionary *p in entry[@"phonetics"] ?: @[]) {
+                        if ([p[@"text"] isKindOfClass:NSString.class] &&
+                            [p[@"text"] length]) { phonetic = p[@"text"]; break; }
+                    }
+                }
+                NSMutableArray<NSString *> *lines = [NSMutableArray array];
+                NSArray *meanings = entry[@"meanings"];
+                NSUInteger mcount = MIN((NSUInteger)2, meanings.count);
+                for (NSUInteger i = 0; i < mcount; i++) {
+                    NSDictionary *m = meanings[i];
+                    NSMutableArray<NSString *> *defs = [NSMutableArray array];
+                    NSArray *ds = m[@"definitions"];
+                    for (NSUInteger j = 0; j < MIN((NSUInteger)2, ds.count); j++)
+                        if ([ds[j][@"definition"] isKindOfClass:NSString.class])
+                            [defs addObject:ds[j][@"definition"]];
+                    if (defs.count)
+                        [lines addObject:[NSString stringWithFormat:@"%@ %@",
+                            m[@"partOfSpeech"] ?: @"",
+                            [defs componentsJoinedByString:@"; "]]];
+                }
+                if (!lines.count && ![phonetic isKindOfClass:NSString.class]) {
+                    done(nil); return;
+                }
+                NSMutableString *out = [NSMutableString string];
+                if ([phonetic isKindOfClass:NSString.class] && phonetic.length)
+                    [out appendFormat:@"%@  ", phonetic];
+                [out appendString:[lines componentsJoinedByString:@"\n"]];
+                done(out.length ? out : nil);
+            });
+        }] resume];
+}
+
+/* ================= 全局热键（Carbon，不申请 TCC） ================= */
+static NSString *bt_hotkey_display(UInt32 code, UInt32 mods) {
+    static NSDictionary *names = nil;
+    if (!names) names = @{@0:@"A",@1:@"S",@2:@"D",@3:@"F",@4:@"H",@5:@"G",@6:@"Z",
+        @7:@"X",@8:@"C",@9:@"V",@11:@"B",@12:@"Q",@13:@"W",@14:@"E",@15:@"R",
+        @16:@"Y",@17:@"T",@18:@"1",@19:@"2",@20:@"3",@21:@"4",@22:@"6",@23:@"5",
+        @24:@"=",@25:@"9",@26:@"7",@27:@"-",@28:@"8",@29:@"0",@31:@"O",@32:@"U",
+        @34:@"I",@35:@"P",@37:@"L",@38:@"J",@40:@"K",@45:@"N",@46:@"M",@49:@"Space",
+        @36:@"↩",@48:@"⇥",@51:@"⌫",@122:@"F1",@120:@"F2",@99:@"F3",@118:@"F4",
+        @96:@"F5",@97:@"F6",@98:@"F7",@100:@"F8",@101:@"F9",@109:@"F10",
+        @103:@"F11",@111:@"F12"};
+    NSMutableString *s = [NSMutableString string];
+    if (mods & controlKey) [s appendString:@"⌃"];
+    if (mods & optionKey) [s appendString:@"⌥"];
+    if (mods & shiftKey) [s appendString:@"⇧"];
+    if (mods & cmdKey) [s appendString:@"⌘"];
+    [s appendString:names[@(code)] ?: [NSString stringWithFormat:@"Key%u", code]];
+    return s;
+}
+static UInt32 bt_saved_hotkey_code(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    return [d objectForKey:@"bt_hotkey_code"]
+        ? (UInt32)[d integerForKey:@"bt_hotkey_code"] : 2; /* D */
+}
+static UInt32 bt_saved_hotkey_mods(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    return [d objectForKey:@"bt_hotkey_mods"]
+        ? (UInt32)[d integerForKey:@"bt_hotkey_mods"]
+        : (controlKey | optionKey); /* ⌃⌥D，避开 BloodSnap OCR ⌃⌥T */
+}
+static OSStatus bt_hotkey_handler(EventHandlerCallRef next, EventRef event, void *ud) {
+    (void)next; (void)event; (void)ud;
+    dispatch_async(dispatch_get_main_queue(), ^{ bt_show_popover(); });
+    return noErr;
+}
+static OSStatus bt_register_hotkey(UInt32 code, UInt32 mods) {
+    static BOOL handlerInstalled = NO;
+    if (!handlerInstalled) {
+        EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
+        InstallEventHandler(GetApplicationEventTarget(), bt_hotkey_handler,
+            1, &spec, NULL, NULL);
+        handlerInstalled = YES;
+    }
+    if (g_hotkey_ref) { UnregisterEventHotKey(g_hotkey_ref); g_hotkey_ref = NULL; }
+    EventHotKeyID hid = {'BTRN', 1};
+    OSStatus st = RegisterEventHotKey(code, mods, hid,
+        GetApplicationEventTarget(), 0, &g_hotkey_ref);
+    bt_log_ns([NSString stringWithFormat:@"hotkey register %@ code=%u mods=%u status=%d",
+        bt_hotkey_display(code, mods), code, mods, (int)st]);
+    return st;
+}
+
 /* ================= 弹窗 UI ================= */
 @interface BTTarget : NSObject
+- (void)translateClicked:(id)sender;
+- (void)historyClicked:(id)sender;
 - (void)settingsClicked:(id)sender;
 - (void)statusClicked:(id)sender;
 - (void)menuAction:(NSMenuItem *)sender;
@@ -372,10 +582,50 @@ void bt_app_execute(int32_t engine, int32_t direction) {
 @end
 static BTTarget *g_target = nil;
 @implementation BTTarget
+- (void)segChanged:(id)sender {
+    (void)sender;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    [d setInteger:bt_seg_to_engine(g_engine_seg.selectedSegment) forKey:@"bt_engine"];
+    [d setInteger:g_dir_seg.selectedSegment forKey:@"bt_dir_mode"];
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    (void)tableView;
+    bt_history_load();
+    return g_history.count;
+}
+- (id)tableView:(NSTableView *)tableView
+    objectValueForTableColumn:(NSTableColumn *)column row:(NSInteger)row {
+    (void)tableView; (void)column;
+    bt_history_load();
+    if (row < 0 || row >= (NSInteger)g_history.count) return @"";
+    NSDictionary *e = g_history[row];
+    NSString *text = [e[@"text"] stringByReplacingOccurrencesOfString:@"\n"
+        withString:@" "];
+    if (text.length > 34) text = [[text substringToIndex:34]
+        stringByAppendingString:@"…"];
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"MM-dd HH:mm";
+    NSString *when = [f stringFromDate:
+        [NSDate dateWithTimeIntervalSince1970:[e[@"ts"] doubleValue]]];
+    return [NSString stringWithFormat:@"%@  ·  %@  ·  %@", text,
+        bt_engine_name([e[@"engine"] intValue]), when];
+}
+- (void)historyClicked:(id)sender {
+    (void)sender;
+    NSInteger row = g_history_table.clickedRow;
+    if (row < 0) row = g_history_table.selectedRow;
+    bt_history_load();
+    if (row < 0 || row >= (NSInteger)g_history.count) return;
+    NSDictionary *e = g_history[row];
+    g_input.string = e[@"text"] ?: @"";
+    g_hint.hidden = g_input.string.length > 0;
+    g_engine_seg.selectedSegment = bt_engine_to_seg([e[@"engine"] intValue]);
+    [self translateClicked:nil];
+}
 - (void)translateClicked:(id)sender {
     (void)sender;
     g_stash_text = g_input.string ?: @"";
-    int engine = (int)g_engine_seg.selectedSegment;
+    int engine = bt_seg_to_engine(g_engine_seg.selectedSegment);
     int mode = (int)g_dir_seg.selectedSegment;
     [[NSUserDefaults standardUserDefaults] setInteger:engine forKey:@"bt_engine"];
     [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:@"bt_dir_mode"];
@@ -463,9 +713,9 @@ static NSButton *bt_button(NSString *title, NSRect r, SEL action) {
 }
 
 static NSView *bt_build_popover_view(void) {
-    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 492)];
-    [v addSubview:bt_label(@"BloodTrans 翻译", NSMakeRect(16, 456, 180, 22), 15, YES, nil)];
-    g_dir_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(212, 454, 192, 24)];
+    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 580)];
+    [v addSubview:bt_label(@"BloodTrans 翻译", NSMakeRect(16, 544, 180, 22), 15, YES, nil)];
+    g_dir_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(212, 542, 192, 24)];
     g_dir_seg.segmentCount = 3;
     [g_dir_seg setLabel:@"自动" forSegment:0];
     [g_dir_seg setLabel:@"中→英" forSegment:1];
@@ -474,10 +724,10 @@ static NSView *bt_build_popover_view(void) {
         [[NSUserDefaults standardUserDefaults] integerForKey:@"bt_dir_mode"];
     [v addSubview:g_dir_seg];
 
-    [v addSubview:bt_label(@"输入（查词 / 查句）", NSMakeRect(16, 432, 200, 18), 11, NO,
+    [v addSubview:bt_label(@"输入（查词 / 查句）", NSMakeRect(16, 520, 200, 18), 11, NO,
         NSColor.secondaryLabelColor)];
-    [v addSubview:bt_text_scroll(NSMakeRect(16, 324, 388, 104), YES, &g_input)];
-    g_hint = bt_label(@"粘贴或输入中文 / 英文…", NSMakeRect(24, 396, 300, 20), 14, NO,
+    [v addSubview:bt_text_scroll(NSMakeRect(16, 412, 388, 104), YES, &g_input)];
+    g_hint = bt_label(@"粘贴或输入中文 / 英文…", NSMakeRect(24, 484, 300, 20), 14, NO,
         NSColor.placeholderTextColor);
     [v addSubview:g_hint];
     [[NSNotificationCenter defaultCenter] addObserverForName:NSTextDidChangeNotification
@@ -485,44 +735,72 @@ static NSView *bt_build_popover_view(void) {
             (void)n; g_hint.hidden = g_input.string.length > 0;
         }];
 
-    g_engine_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(16, 288, 268, 26)];
-    g_engine_seg.segmentCount = 3;
-    [g_engine_seg setLabel:@"Apple 本地" forSegment:0];
-    [g_engine_seg setLabel:@"Bing" forSegment:1];
-    [g_engine_seg setLabel:@"大模型" forSegment:2];
-    g_engine_seg.selectedSegment =
-        [[NSUserDefaults standardUserDefaults] integerForKey:@"bt_engine"];
+    g_engine_seg = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(16, 376, 180, 26)];
+    g_engine_seg.segmentCount = 2;
+    [g_engine_seg setLabel:@"Bing" forSegment:0];
+    [g_engine_seg setLabel:@"大模型" forSegment:1];
+    g_engine_seg.selectedSegment = bt_engine_to_seg(bt_saved_engine());
     [v addSubview:g_engine_seg];
-    g_translate_btn = bt_button(@"翻译 ⌘⏎", NSMakeRect(292, 286, 112, 28),
+    g_translate_btn = bt_button(@"翻译 ⌘⏎", NSMakeRect(292, 374, 112, 28),
         @selector(translateClicked:));
     g_translate_btn.keyEquivalent = @"\r";
     g_translate_btn.keyEquivalentModifierMask = NSEventModifierFlagCommand;
     [v addSubview:g_translate_btn];
 
-    [v addSubview:bt_label(@"译文", NSMakeRect(16, 264, 200, 18), 11, NO,
+    [v addSubview:bt_label(@"译文", NSMakeRect(16, 352, 200, 18), 11, NO,
         NSColor.secondaryLabelColor)];
-    [v addSubview:bt_text_scroll(NSMakeRect(16, 156, 388, 104), NO, &g_output)];
+    [v addSubview:bt_text_scroll(NSMakeRect(16, 244, 388, 104), NO, &g_output)];
 
-    g_copy_btn = bt_button(@"复制译文", NSMakeRect(16, 120, 92, 26), @selector(copyClicked:));
+    g_copy_btn = bt_button(@"复制译文", NSMakeRect(16, 208, 92, 26), @selector(copyClicked:));
     [v addSubview:g_copy_btn];
-    [v addSubview:bt_button(@"设置", NSMakeRect(116, 120, 64, 26), @selector(settingsClicked:))];
-    g_download_btn = bt_button(@"下载语言包", NSMakeRect(188, 120, 112, 26),
-        @selector(downloadClicked:));
-    g_download_btn.hidden = YES;
-    [v addSubview:g_download_btn];
-    g_cancel_btn = bt_button(@"取消", NSMakeRect(340, 120, 64, 26), @selector(cancelClicked:));
+    [v addSubview:bt_button(@"设置", NSMakeRect(116, 208, 64, 26), @selector(settingsClicked:))];
+    g_cancel_btn = bt_button(@"取消", NSMakeRect(340, 208, 64, 26), @selector(cancelClicked:));
     g_cancel_btn.hidden = YES;
     [v addSubview:g_cancel_btn];
 
-    g_status = bt_label(@"选引擎后点翻译（⌘⏎）。Apple 本地需先下载语言包。",
-        NSMakeRect(16, 12, 388, 100), 12, NO, NSColor.secondaryLabelColor);
+    g_dict = bt_label(@"", NSMakeRect(16, 166, 388, 38), 12, NO,
+        NSColor.secondaryLabelColor);
+    g_dict.cell.wraps = YES;
+    g_dict.cell.lineBreakMode = NSLineBreakByWordWrapping;
+    g_dict.selectable = YES;
+    g_dict.hidden = YES;
+    [v addSubview:g_dict];
+
+    g_status = bt_label(@"选引擎后点翻译（⌘⏎），或复制文本后按热键打开自动翻译。",
+        NSMakeRect(16, 140, 388, 24), 12, NO, NSColor.secondaryLabelColor);
     g_status.cell.wraps = YES;
     g_status.cell.lineBreakMode = NSLineBreakByWordWrapping;
     [v addSubview:g_status];
+
+    [v addSubview:bt_label(@"历史记录（点一条回填并翻译）",
+        NSMakeRect(16, 116, 260, 18), 11, NO, NSColor.secondaryLabelColor)];
+    NSScrollView *hsv = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 16, 388, 96)];
+    hsv.hasVerticalScroller = YES;
+    hsv.borderType = NSBezelBorder;
+    g_history_table = [[NSTableView alloc] initWithFrame:hsv.bounds];
+    NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"history"];
+    col.width = 380;
+    col.title = @"";
+    [g_history_table addTableColumn:col];
+    g_history_table.headerView = nil;
+    g_history_table.rowHeight = 18;
+    g_history_table.dataSource = (id<NSTableViewDataSource>)g_target;
+    g_history_table.delegate = (id<NSTableViewDelegate>)g_target;
+    g_history_table.target = g_target;
+    g_history_table.action = @selector(historyClicked:);
+    hsv.documentView = g_history_table;
+    [v addSubview:hsv];
+    bt_history_load();
+    [g_history_table reloadData];
+
+    g_engine_seg.target = g_target;
+    g_engine_seg.action = @selector(segChanged:);
+    g_dir_seg.target = g_target;
+    g_dir_seg.action = @selector(segChanged:);
     return v;
 }
 
-static void bt_check_apple_status(void) {
+__attribute__((unused)) static void bt_check_apple_status(void) {
     NSString *helper = bt_helper_path();
     if (![NSFileManager.defaultManager isExecutableFileAtPath:helper]) return;
     NSTask *task = [[NSTask alloc] init];
@@ -547,7 +825,7 @@ static void bt_show_popover(void) {
     if (!g_popover) {
         g_popover = [[NSPopover alloc] init];
         g_popover.behavior = NSPopoverBehaviorTransient;
-        g_popover.contentSize = NSMakeSize(420, 492);
+        g_popover.contentSize = NSMakeSize(420, 580);
         NSViewController *vc = [[NSViewController alloc] init];
         vc.view = bt_build_popover_view();
         g_popover.contentViewController = vc;
@@ -556,37 +834,82 @@ static void bt_show_popover(void) {
     [NSApp activateIgnoringOtherApps:YES];
     NSButton *btn = g_status_item.button;
     [g_popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
-    [g_popover.contentViewController.view.window makeFirstResponder:g_input];
+    NSWindow *win = g_popover.contentViewController.view.window;
+    [win makeKeyAndOrderFront:nil];
+    [win makeFirstResponder:g_input];
+    /* popover 窗口刚 show 时可能还没成为 key，下一轮 runloop 再补一次焦点 */
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_popover.shown) {
+            [win makeKeyAndOrderFront:nil];
+            [win makeFirstResponder:g_input];
+        }
+    });
     bt_log_ns(@"popover shown");
-    bt_check_apple_status();
+    /* 打开时自动填剪贴板并翻译（设置开关，默认开）：
+     * 与输入框现有内容相同不重复请求。 */
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL autoClip = [d objectForKey:@"bt_auto_clipboard"]
+        ? [d boolForKey:@"bt_auto_clipboard"] : YES;
+    if (autoClip) {
+        NSString *clip = [[NSPasteboard.generalPasteboard
+            stringForType:NSPasteboardTypeString]
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *cur = [g_input.string stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (clip.length && ![clip isEqualToString:cur]) {
+            g_input.string = clip;
+            g_hint.hidden = YES;
+            bt_log_ns(@"autofill clipboard and translate");
+            [g_target translateClicked:nil];
+        }
+    }
 }
 
 /* ================= 设置窗 ================= */
 static void bt_show_settings(void) {
     if (!g_settings_win) {
-        g_settings_win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 440, 280)
+        g_settings_win = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 440, 360)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
             backing:NSBackingStoreBuffered defer:NO];
         g_settings_win.title = @"BloodTrans 设置";
         g_settings_win.releasedWhenClosed = NO;
         NSView *v = g_settings_win.contentView;
-        [v addSubview:bt_label(@"大模型（OpenAI 兼容接口）", NSMakeRect(20, 238, 300, 20), 14, YES, nil)];
-        [v addSubview:bt_label(@"Base URL", NSMakeRect(20, 206, 90, 20), 12, NO, nil)];
-        g_set_base = [[NSTextField alloc] initWithFrame:NSMakeRect(116, 204, 304, 24)];
+        [v addSubview:bt_label(@"大模型（OpenAI 兼容接口）", NSMakeRect(20, 318, 300, 20), 14, YES, nil)];
+        [v addSubview:bt_label(@"Base URL", NSMakeRect(20, 286, 90, 20), 12, NO, nil)];
+        g_set_base = [[NSTextField alloc] initWithFrame:NSMakeRect(116, 284, 304, 24)];
         [v addSubview:g_set_base];
-        [v addSubview:bt_label(@"Model", NSMakeRect(20, 172, 90, 20), 12, NO, nil)];
-        g_set_model = [[NSTextField alloc] initWithFrame:NSMakeRect(116, 170, 304, 24)];
+        [v addSubview:bt_label(@"Model", NSMakeRect(20, 252, 90, 20), 12, NO, nil)];
+        g_set_model = [[NSTextField alloc] initWithFrame:NSMakeRect(116, 250, 304, 24)];
         [v addSubview:g_set_model];
-        [v addSubview:bt_label(@"API Key", NSMakeRect(20, 138, 90, 20), 12, NO, nil)];
-        g_set_key = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(116, 136, 304, 24)];
+        [v addSubview:bt_label(@"API Key", NSMakeRect(20, 218, 90, 20), 12, NO, nil)];
+        g_set_key = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(116, 216, 304, 24)];
         [v addSubview:g_set_key];
-        [v addSubview:bt_label(@"Key 只存 macOS 钥匙串，不落文件。留空保存 = 不改已存 Key。",
-            NSMakeRect(116, 112, 304, 18), 11, NO, NSColor.secondaryLabelColor)];
-        NSButton *save = bt_button(@"保存", NSMakeRect(340, 72, 80, 28), @selector(saveSettings:));
+        [v addSubview:bt_label(@"Key 只存钥匙串，不落文件。留空保存 = 不改已存。",
+            NSMakeRect(116, 192, 304, 18), 11, NO, NSColor.secondaryLabelColor)];
+        NSButton *save = bt_button(@"保存", NSMakeRect(340, 152, 80, 28), @selector(saveSettings:));
         [v addSubview:save];
-        NSButton *clear = bt_button(@"清除 Key", NSMakeRect(244, 72, 88, 28), @selector(clearKey:));
+        NSButton *clear = bt_button(@"清除 Key", NSMakeRect(244, 152, 88, 28), @selector(clearKey:));
         [v addSubview:clear];
-        g_set_status = bt_label(@"", NSMakeRect(20, 20, 400, 40), 12, NO,
+        g_login_check = [[NSButton alloc] initWithFrame:NSMakeRect(20, 124, 140, 22)];
+        g_login_check.buttonType = NSButtonTypeSwitch;
+        g_login_check.title = @"开机启动";
+        g_login_check.target = g_target;
+        g_login_check.action = @selector(toggleLoginItem:);
+        [v addSubview:g_login_check];
+        g_autoclip_check = [[NSButton alloc] initWithFrame:NSMakeRect(20, 96, 320, 22)];
+        g_autoclip_check.buttonType = NSButtonTypeSwitch;
+        g_autoclip_check.title = @"打开时自动填入剪贴板并翻译";
+        g_autoclip_check.target = g_target;
+        g_autoclip_check.action = @selector(toggleAutoClip:);
+        [v addSubview:g_autoclip_check];
+        [v addSubview:bt_label(@"全局热键", NSMakeRect(20, 64, 90, 20), 12, NO, nil)];
+        g_hotkey_btn = bt_button(@"⌃⌥D", NSMakeRect(116, 60, 150, 26),
+            @selector(recordHotkey:));
+        [v addSubview:g_hotkey_btn];
+        [v addSubview:bt_button(@"清空历史", NSMakeRect(332, 60, 88, 26),
+            @selector(clearHistory:))];
+        g_set_status = bt_label(@"", NSMakeRect(20, 10, 400, 44), 12, NO,
             NSColor.secondaryLabelColor);
         g_set_status.cell.wraps = YES;
         [v addSubview:g_set_status];
@@ -596,9 +919,29 @@ static void bt_show_settings(void) {
     g_set_model.stringValue = bt_llm_model();
     g_set_key.stringValue = @"";
     g_set_key.placeholderString = bt_keychain_get().length ? @"已保存（留空不改）" : @"sk-…";
-    g_set_status.stringValue = @"";
+    NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+    g_autoclip_check.state = (![defs objectForKey:@"bt_auto_clipboard"] ||
+        [defs boolForKey:@"bt_auto_clipboard"])
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    if (!g_hotkey_recording)
+        g_hotkey_btn.title = [NSString stringWithFormat:@"%@（点击录制）",
+            bt_hotkey_display(bt_saved_hotkey_code(), bt_saved_hotkey_mods())];
+    SMAppServiceStatus loginStatus = SMAppService.mainAppService.status;
+    g_login_check.state = loginStatus == SMAppServiceStatusEnabled
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    g_set_status.stringValue = loginStatus == SMAppServiceStatusRequiresApproval
+        ? @"开机启动待批准：系统设置→通用→登录项里允许 BloodTrans。"
+        : @"";
     [NSApp activateIgnoringOtherApps:YES];
     [g_settings_win makeKeyAndOrderFront:nil];
+    [g_settings_win makeFirstResponder:g_set_base];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (g_settings_win.isVisible) {
+            [g_settings_win makeKeyAndOrderFront:nil];
+            if (![g_settings_win.firstResponder isKindOfClass:NSTextView.class])
+                [g_settings_win makeFirstResponder:g_set_base];
+        }
+    });
 }
 
 @implementation BTTarget (Settings)
@@ -622,6 +965,98 @@ static void bt_show_settings(void) {
     }
     g_set_status.stringValue = @"已保存。回菜单栏弹窗选「大模型」引擎翻译。";
     bt_log_ns(@"settings saved");
+}
+- (void)toggleLoginItem:(id)sender {
+    (void)sender;
+    BOOL wantOn = g_login_check.state == NSControlStateValueOn;
+    NSError *err = nil;
+    BOOL ok = wantOn
+        ? [SMAppService.mainAppService registerAndReturnError:&err]
+        : [SMAppService.mainAppService unregisterAndReturnError:&err];
+    SMAppServiceStatus status = SMAppService.mainAppService.status;
+    /* 按系统真实状态回显，失败不假装成功 */
+    g_login_check.state = status == SMAppServiceStatusEnabled
+        ? NSControlStateValueOn : NSControlStateValueOff;
+    if (ok && ((wantOn && status == SMAppServiceStatusEnabled) ||
+               (!wantOn && status != SMAppServiceStatusEnabled))) {
+        g_set_status.stringValue = wantOn ? @"开机启动已打开。" : @"开机启动已关闭。";
+    } else if (status == SMAppServiceStatusRequiresApproval) {
+        g_set_status.stringValue =
+            @"开机启动待批准：系统设置→通用→登录项里允许 BloodTrans。";
+    } else {
+        g_set_status.stringValue = [NSString stringWithFormat:
+            @"开机启动%@失败：%@", wantOn ? @"打开" : @"关闭",
+            err.localizedDescription ?: @"未知错误"];
+    }
+    bt_log_ns([NSString stringWithFormat:@"login item wantOn=%d ok=%d status=%ld err=%@",
+        wantOn, ok, (long)status, err.localizedDescription ?: @"-"]);
+}
+- (void)toggleAutoClip:(id)sender {
+    (void)sender;
+    BOOL on = g_autoclip_check.state == NSControlStateValueOn;
+    [NSUserDefaults.standardUserDefaults setBool:on forKey:@"bt_auto_clipboard"];
+    g_set_status.stringValue = on
+        ? @"已打开：打开弹窗时自动填入剪贴板并翻译。"
+        : @"已关闭：打开弹窗不再自动填剪贴板。";
+}
+- (void)clearHistory:(id)sender {
+    (void)sender;
+    bt_history_clear();
+    g_set_status.stringValue = @"历史记录已清空。";
+    bt_log_ns(@"history cleared");
+}
+- (void)recordHotkey:(id)sender {
+    (void)sender;
+    if (g_hotkey_recording) return;
+    g_hotkey_recording = YES;
+    g_hotkey_btn.title = @"按组合键…（Esc 取消）";
+    g_set_status.stringValue = @"录制中：按带 ⌃/⌥/⌘ 的组合键，Esc 取消。";
+    g_hotkey_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+        handler:^NSEvent *(NSEvent *e) {
+            UInt32 code = e.keyCode;
+            if (code == 53) { /* Esc */
+                g_hotkey_recording = NO;
+                [NSEvent removeMonitor:g_hotkey_monitor];
+                g_hotkey_monitor = nil;
+                g_hotkey_btn.title = [NSString stringWithFormat:@"%@（点击录制）",
+                    bt_hotkey_display(bt_saved_hotkey_code(), bt_saved_hotkey_mods())];
+                g_set_status.stringValue = @"已取消录制，热键不变。";
+                return nil;
+            }
+            UInt32 mods = 0;
+            if (e.modifierFlags & NSEventModifierFlagCommand) mods |= cmdKey;
+            if (e.modifierFlags & NSEventModifierFlagControl) mods |= controlKey;
+            if (e.modifierFlags & NSEventModifierFlagOption) mods |= optionKey;
+            if (e.modifierFlags & NSEventModifierFlagShift) mods |= shiftKey;
+            if (!(mods & (cmdKey | controlKey | optionKey))) {
+                g_set_status.stringValue = @"组合键至少带 ⌃/⌥/⌘ 之一，继续录制…";
+                return nil;
+            }
+            g_hotkey_recording = NO;
+            [NSEvent removeMonitor:g_hotkey_monitor];
+            g_hotkey_monitor = nil;
+            UInt32 oldCode = bt_saved_hotkey_code();
+            UInt32 oldMods = bt_saved_hotkey_mods();
+            OSStatus st = bt_register_hotkey(code, mods);
+            if (st == noErr) {
+                NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+                [d setInteger:code forKey:@"bt_hotkey_code"];
+                [d setInteger:mods forKey:@"bt_hotkey_mods"];
+                g_hotkey_btn.title = [NSString stringWithFormat:@"%@（点击录制）",
+                    bt_hotkey_display(code, mods)];
+                g_set_status.stringValue = [NSString stringWithFormat:
+                    @"全局热键已设为 %@，立即生效。", bt_hotkey_display(code, mods)];
+            } else {
+                bt_register_hotkey(oldCode, oldMods);
+                g_hotkey_btn.title = [NSString stringWithFormat:@"%@（点击录制）",
+                    bt_hotkey_display(oldCode, oldMods)];
+                g_set_status.stringValue = [NSString stringWithFormat:
+                    @"热键 %@ 注册失败（可能已被占用，status %d），已恢复 %@。",
+                    bt_hotkey_display(code, mods), (int)st,
+                    bt_hotkey_display(oldCode, oldMods)];
+            }
+            return nil;
+        }];
 }
 - (void)clearKey:(id)sender {
     (void)sender;
@@ -658,6 +1093,51 @@ static void bt_show_settings(void) {
 }
 @end
 
+/* ================= 主菜单 =================
+ * LSUIElement 菜单栏 app 没有 nib 建的菜单时，⌘V/⌘C/⌘X/⌘A/⌘Z 没有
+ * 菜单项承接 key equivalent，文本框收不到 paste: 等动作（2026-12-31
+ * 用户实测键盘粘贴失败）。启动时建标准 mainMenu：App + Edit，
+ * 动作 target=nil 走响应链到当前 firstResponder（输入框/字段编辑器）。 */
+static NSMenuItem *bt_menu_item(NSString *title, SEL action, NSString *key,
+                                NSEventModifierFlags mask) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
+        action:action keyEquivalent:key];
+    item.keyEquivalentModifierMask = mask;
+    item.target = nil;
+    return item;
+}
+static void bt_install_main_menu(void) {
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *appItem = [[NSMenuItem alloc] init];
+    NSMenu *appMenu = [[NSMenu alloc] initWithTitle:@"BloodTrans"];
+    [appMenu addItem:bt_menu_item(@"退出 BloodTrans", @selector(terminate:), @"q",
+        NSEventModifierFlagCommand)];
+    appItem.submenu = appMenu;
+    [mainMenu addItem:appItem];
+
+    NSMenuItem *editItem = [[NSMenuItem alloc] init];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"编辑"];
+    [editMenu addItem:bt_menu_item(@"撤销", @selector(undo:), @"z",
+        NSEventModifierFlagCommand)];
+    [editMenu addItem:bt_menu_item(@"重做", @selector(redo:), @"Z",
+        NSEventModifierFlagCommand | NSEventModifierFlagShift)];
+    [editMenu addItem:NSMenuItem.separatorItem];
+    [editMenu addItem:bt_menu_item(@"剪切", @selector(cut:), @"x",
+        NSEventModifierFlagCommand)];
+    [editMenu addItem:bt_menu_item(@"复制", @selector(copy:), @"c",
+        NSEventModifierFlagCommand)];
+    [editMenu addItem:bt_menu_item(@"粘贴", @selector(paste:), @"v",
+        NSEventModifierFlagCommand)];
+    [editMenu addItem:NSMenuItem.separatorItem];
+    [editMenu addItem:bt_menu_item(@"全选", @selector(selectAll:), @"a",
+        NSEventModifierFlagCommand)];
+    editItem.submenu = editMenu;
+    [mainMenu addItem:editItem];
+
+    NSApp.mainMenu = mainMenu;
+}
+
 /* ================= 自验（--selftest-*，不弹窗） ================= */
 static void bt_pump_until_done(int target, double timeoutSec) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
@@ -669,6 +1149,156 @@ static void bt_pump_until_done(int target, double timeoutSec) {
         [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
     }
+}
+static void bt_pump_brief(void) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.15];
+    while (deadline.timeIntervalSinceNow > 0) {
+        NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny
+            untilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]
+            inMode:NSDefaultRunLoopMode dequeue:YES];
+        if (e) [NSApp sendEvent:e];
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+            beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+}
+/* 合成 ⌘<char> keyDown 经 NSApp 分发，验 mainMenu key equivalent 路由 */
+static void bt_send_cmd_key(NSWindow *win, NSString *ch, unsigned short keyCode,
+                            NSView *focus) {
+    for (int i = 0; i < 20 && !win.isKeyWindow; i++) {
+        [NSApp activateIgnoringOtherApps:YES];
+        [win makeKeyAndOrderFront:nil];
+        if (focus) [win makeFirstResponder:focus];
+        bt_pump_brief();
+    }
+    if (focus) [win makeFirstResponder:focus];
+    [NSApp.mainMenu update];
+    NSEvent *e = [NSEvent keyEventWithType:NSEventTypeKeyDown
+        location:NSMakePoint(10, 10) modifierFlags:NSEventModifierFlagCommand
+        timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:win.windowNumber context:nil
+        characters:ch charactersIgnoringModifiers:ch
+        isARepeat:NO keyCode:keyCode];
+    [NSApp sendEvent:e];
+    bt_pump_brief();
+}
+static void bt_set_pb(NSString *s) {
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    [pb setString:s forType:NSPasteboardTypeString];
+}
+/* 自测无 Blood 事件循环：排空队列并按 main.blood 同口径决策后执行 */
+static void bt_selftest_drain(void) {
+    while (g_ev_head != g_ev_tail) {
+        BTEvent ev = g_events[g_ev_head];
+        g_ev_head = (g_ev_head + 1) % BT_EV_CAP;
+        if (ev.code != 1) continue;
+        int engine = ev.a / 16, mode = ev.a % 16;
+        int dir;
+        if (mode == 1) dir = 2;
+        else if (mode == 2) dir = 1;
+        else {
+            dir = 1;
+            for (NSUInteger i = 0; i < g_stash_text.length; i++) {
+                unichar c = [g_stash_text characterAtIndex:i];
+                if (c >= 0x4E00 && c <= 0x9FFF) { dir = 2; break; }
+            }
+        }
+        bt_app_execute(engine, dir);
+    }
+}
+static int bt_selftest_paste(void) {
+    int fails = 0;
+    NSString *savedPB = [NSPasteboard.generalPasteboard
+        stringForType:NSPasteboardTypeString];
+    /* 主菜单结构 */
+    NSMenu *edit = NSApp.mainMenu.itemArray.count > 1
+        ? NSApp.mainMenu.itemArray[1].submenu : nil;
+    BOOL menu_ok = edit != nil;
+    for (NSString *k in @[@"z", @"Z", @"x", @"c", @"v", @"a"]) {
+        BOOL found = NO;
+        for (NSMenuItem *it in edit.itemArray)
+            if ([it.keyEquivalent isEqualToString:k]) found = YES;
+        menu_ok = menu_ok && found;
+    }
+    printf("PASTE-TEST mainmenu-edit %s\n", menu_ok ? "PASS" : "FAIL");
+    if (!menu_ok) fails++;
+
+    /* 弹窗输入框 ⌘V / ⌘X / ⌘Z，译文区 ⌘A+⌘C */
+    NSView *v = bt_build_popover_view();
+    NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(-3000, -3000, 420, 492)
+        styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+    win.contentView = v;
+    win.releasedWhenClosed = NO;
+    [NSApp activateIgnoringOtherApps:YES];
+    [win makeKeyAndOrderFront:nil];
+    [win makeFirstResponder:g_input];
+    bt_pump_brief();
+    g_input.string = @"";
+    bt_set_pb(@"粘贴测试 paste-ok");
+    bt_send_cmd_key(win, @"v", 9, g_input);
+    BOOL paste_ok = [g_input.string isEqualToString:@"粘贴测试 paste-ok"];
+    printf("PASTE-TEST input-cmd-v %s text=%s\n", paste_ok ? "PASS" : "FAIL",
+        g_input.string.UTF8String);
+    if (!paste_ok) fails++;
+
+    [g_input setSelectedRange:NSMakeRange(0, g_input.string.length)];
+    bt_send_cmd_key(win, @"x", 7, g_input);
+    NSString *pbAfterCut = [NSPasteboard.generalPasteboard
+        stringForType:NSPasteboardTypeString];
+    BOOL cut_ok = g_input.string.length == 0 &&
+        [pbAfterCut isEqualToString:@"粘贴测试 paste-ok"];
+    printf("PASTE-TEST input-cmd-x %s text=%s pb=%s\n", cut_ok ? "PASS" : "FAIL",
+        g_input.string.UTF8String, (pbAfterCut ?: @"").UTF8String);
+    if (!cut_ok) fails++;
+
+    bt_send_cmd_key(win, @"z", 6, g_input);
+    BOOL undo_ok = [g_input.string isEqualToString:@"粘贴测试 paste-ok"];
+    printf("PASTE-TEST input-cmd-z-undo %s text=%s\n", undo_ok ? "PASS" : "FAIL",
+        g_input.string.UTF8String);
+    if (!undo_ok) fails++;
+
+    g_output.string = @"output copy test 译文";
+    [win makeFirstResponder:g_output];
+    bt_pump_brief();
+    bt_send_cmd_key(win, @"a", 0, g_output);
+    BOOL sel_ok = g_output.selectedRange.length == g_output.string.length;
+    bt_send_cmd_key(win, @"c", 8, g_output);
+    NSString *pbAfterCopy = [NSPasteboard.generalPasteboard
+        stringForType:NSPasteboardTypeString];
+    BOOL copy_ok = sel_ok && [pbAfterCopy isEqualToString:g_output.string];
+    printf("PASTE-TEST output-cmd-a-cmd-c %s sel=%lu pb=%s\n",
+        copy_ok ? "PASS" : "FAIL", (unsigned long)g_output.selectedRange.length,
+        (pbAfterCopy ?: @"").UTF8String);
+    if (!copy_ok) fails++;
+    [win close];
+
+    /* 设置窗三字段 ⌘V */
+    bt_show_settings();
+    [g_settings_win setFrameOrigin:NSMakePoint(-3000, -3000)];
+    struct { NSTextField *field; NSString *name; NSString *sentinel; } fields[3] = {
+        {g_set_base, @"base", @"https://example.com/v1"},
+        {g_set_model, @"model", @"test-model-x"},
+        {g_set_key, @"key", @"sk-paste-test-123"},
+    };
+    for (int i = 0; i < 3; i++) {
+        fields[i].field.stringValue = @"";
+        bt_set_pb(fields[i].sentinel);
+        [g_settings_win makeKeyAndOrderFront:nil];
+        [g_settings_win makeFirstResponder:fields[i].field];
+        bt_pump_brief();
+        bt_send_cmd_key(g_settings_win, @"v", 9, fields[i].field);
+        BOOL ok = [fields[i].field.stringValue isEqualToString:fields[i].sentinel];
+        printf("PASTE-TEST settings-%s-cmd-v %s text=%s\n",
+            fields[i].name.UTF8String, ok ? "PASS" : "FAIL",
+            fields[i].field.stringValue.UTF8String);
+        if (!ok) fails++;
+        fields[i].field.stringValue = @"";
+    }
+    [g_settings_win close];
+
+    if (savedPB) bt_set_pb(savedPB);
+    printf("PASTE-TEST done fails=%d\n", fails);
+    return fails ? 1 : 0;
 }
 static int bt_selftest(NSArray<NSString *> *args) {
     NSString *mode = args[0];
@@ -723,8 +1353,9 @@ static int bt_selftest(NSArray<NSString *> *args) {
             g_input.string.UTF8String, ime_ok);
         g_input.string = @"今天天气很好，我们去公园散步。";
         g_hint.hidden = YES;
+        g_engine_seg.selectedSegment = 0; /* Bing */
         g_output.string = @"The weather is nice today; let's take a walk in the park.";
-        g_status.stringValue = @"Apple 本地 · 中→英 · 42 ms";
+        g_status.stringValue = @"Bing · 中→英 · 42 ms";
         /* 复制按钮路径 */
         [g_target copyClicked:nil];
         NSString *pb = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
@@ -739,6 +1370,279 @@ static int bt_selftest(NSArray<NSString *> *args) {
         printf("RENDER path=%s bytes=%lu ok=%d\n", args[1].UTF8String,
             (unsigned long)png.length, wrote);
         return (ime_ok && copy_ok && wrote) ? 0 : 1;
+    }
+    if ([mode isEqualToString:@"--selftest-paste"]) {
+        return bt_selftest_paste();
+    }
+    if ([mode isEqualToString:@"--selftest-hotkey"]) {
+        int fails = 0;
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        id savedAuto = [d objectForKey:@"bt_auto_clipboard"];
+        [d setBool:NO forKey:@"bt_auto_clipboard"];
+        if (!g_status_item) {
+            g_status_item = [[NSStatusBar systemStatusBar]
+                statusItemWithLength:NSSquareStatusItemLength];
+            g_status_item.button.title = @"译";
+        }
+        printf("HOTKEY saved=%s code=%u mods=%u\n",
+            bt_hotkey_display(bt_saved_hotkey_code(), bt_saved_hotkey_mods()).UTF8String,
+            bt_saved_hotkey_code(), bt_saved_hotkey_mods());
+        OSStatus st = bt_register_hotkey(80, controlKey | optionKey | shiftKey);
+        BOOL reg_ok = st == noErr && g_hotkey_ref != NULL;
+        printf("HOTKEY register-test-combo %s status=%d\n",
+            reg_ok ? "PASS" : "FAIL", (int)st);
+        if (!reg_ok) fails++;
+        bt_pump_brief(); /* 等 status item 就绪 */
+        bt_show_popover(); /* 等价热键 handler 的 toggle 动作 */
+        for (int i = 0; i < 20 && !g_popover.shown; i++) bt_pump_brief();
+        BOOL shown = g_popover.shown;
+        printf("HOTKEY toggle-open %s shown=%d\n", shown ? "PASS" : "FAIL", shown);
+        if (!shown) fails++;
+        bt_show_popover();
+        for (int i = 0; i < 20 && g_popover.shown; i++) bt_pump_brief();
+        BOOL closed = !g_popover.shown;
+        printf("HOTKEY toggle-close %s shown=%d\n", closed ? "PASS" : "FAIL",
+            g_popover.shown);
+        if (!closed) fails++;
+        if (g_hotkey_ref) { UnregisterEventHotKey(g_hotkey_ref); g_hotkey_ref = NULL; }
+        if (savedAuto) [d setObject:savedAuto forKey:@"bt_auto_clipboard"];
+        else [d removeObjectForKey:@"bt_auto_clipboard"];
+        printf("HOTKEY done fails=%d\n", fails);
+        return fails ? 1 : 0;
+    }
+    if ([mode isEqualToString:@"--selftest-clipboard"]) {
+        int fails = 0;
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        id savedAuto = [d objectForKey:@"bt_auto_clipboard"];
+        NSInteger savedEngine = [d integerForKey:@"bt_engine"];
+        NSInteger savedDir = [d integerForKey:@"bt_dir_mode"];
+        NSString *savedPB = [NSPasteboard.generalPasteboard
+            stringForType:NSPasteboardTypeString];
+        if (!g_status_item) {
+            g_status_item = [[NSStatusBar systemStatusBar]
+                statusItemWithLength:NSSquareStatusItemLength];
+            g_status_item.button.title = @"译";
+        }
+        [d setBool:NO forKey:@"bt_auto_clipboard"];
+        bt_pump_brief(); /* 等 status item 就绪 */
+        bt_show_popover();
+        for (int i = 0; i < 20 && !g_popover.shown; i++) bt_pump_brief();
+        bt_show_popover();
+        for (int i = 0; i < 20 && g_popover.shown; i++) bt_pump_brief();
+        g_engine_seg.selectedSegment = 0; /* Bing */
+        g_dir_seg.selectedSegment = 0;
+        g_input.string = @"";
+        g_output.string = @"";
+        bt_set_pb(@"Knowledge is power.");
+        [d setBool:YES forKey:@"bt_auto_clipboard"];
+        int target = g_done_count + 1;
+        bt_show_popover();
+        for (int i = 0; i < 20 && !g_popover.shown; i++) bt_pump_brief();
+        printf("CLIPBOARD popover-shown=%d\n", g_popover.shown);
+        bt_selftest_drain();
+        bt_pump_until_done(target, 25);
+        BOOL fill_ok = [g_input.string isEqualToString:@"Knowledge is power."];
+        BOOL trans_ok = g_output.string.length > 0 &&
+            ![g_output.string isEqualToString:g_input.string];
+        printf("CLIPBOARD autofill %s input=%s\n", fill_ok ? "PASS" : "FAIL",
+            g_input.string.UTF8String);
+        printf("CLIPBOARD auto-translate %s output=%s\n",
+            trans_ok ? "PASS" : "FAIL", g_output.string.UTF8String);
+        if (!fill_ok) fails++;
+        if (!trans_ok) fails++;
+        bt_show_popover();
+        for (int i = 0; i < 20 && g_popover.shown; i++) bt_pump_brief();
+        int before = g_done_count;
+        bt_show_popover(); /* 同剪贴板重开 */
+        for (int i = 0; i < 20 && !g_popover.shown; i++) bt_pump_brief();
+        bt_selftest_drain();
+        bt_pump_brief();
+        BOOL no_repeat = g_done_count == before;
+        printf("CLIPBOARD same-no-retranslate %s done=%d\n",
+            no_repeat ? "PASS" : "FAIL", g_done_count);
+        if (!no_repeat) fails++;
+        bt_show_popover(); bt_pump_brief();
+        if (savedAuto) [d setObject:savedAuto forKey:@"bt_auto_clipboard"];
+        else [d removeObjectForKey:@"bt_auto_clipboard"];
+        [d setInteger:savedEngine forKey:@"bt_engine"];
+        [d setInteger:savedDir forKey:@"bt_dir_mode"];
+        if (savedPB) bt_set_pb(savedPB);
+        printf("CLIPBOARD done fails=%d\n", fails);
+        return fails ? 1 : 0;
+    }
+    if ([mode isEqualToString:@"--selftest-dict"]) {
+        int fails = 0;
+        BOOL word_ok = bt_is_single_english_word(@"serendipity") &&
+            bt_is_single_english_word(@"well-known") &&
+            !bt_is_single_english_word(@"hello world") &&
+            !bt_is_single_english_word(@"你好") &&
+            !bt_is_single_english_word(@"hello.");
+        printf("DICT word-detect %s (sentence-no-request by gate)\n",
+            word_ok ? "PASS" : "FAIL");
+        if (!word_ok) fails++;
+        __block NSString *dict = nil;
+        __block BOOL dict_done = NO;
+        bt_fetch_dictionary(@"serendipity", ^(NSString *t) {
+            dict = t; dict_done = YES;
+        });
+        NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
+        while (!dict_done && deadline.timeIntervalSinceNow > 0) bt_pump_brief();
+        BOOL dict_ok = dict.length > 0 &&
+            ([dict containsString:@"/"] || [dict containsString:@"noun"]);
+        printf("DICT serendipity %s text=%s\n", dict_ok ? "PASS" : "FAIL",
+            (dict ?: @"(nil)").UTF8String);
+        if (!dict_ok) fails++;
+        printf("DICT done fails=%d\n", fails);
+        return fails ? 1 : 0;
+    }
+    if ([mode isEqualToString:@"--selftest-history"]) {
+        int fails = 0;
+        NSData *backup = [NSData dataWithContentsOfFile:bt_history_path()];
+        NSView *v = bt_build_popover_view();
+        (void)v;
+        bt_history_clear();
+        g_engine_seg.selectedSegment = 0; /* Bing */
+        g_dir_seg.selectedSegment = 0;
+        for (NSString *text in @[@"History test alpha.",
+                                 @"History test alpha.",
+                                 @"History test beta."]) {
+            g_stash_text = text;
+            int target = g_done_count + 1;
+            bt_app_execute(1, 1);
+            bt_pump_until_done(target, 25);
+        }
+        bt_history_load();
+        BOOL dedupe_ok = g_history.count == 2 &&
+            [g_history[0][@"text"] isEqualToString:@"History test beta."] &&
+            [g_history[1][@"text"] isEqualToString:@"History test alpha."];
+        printf("HISTORY write-dedupe-top %s count=%lu top=%s\n",
+            dedupe_ok ? "PASS" : "FAIL", (unsigned long)g_history.count,
+            g_history.count ? [g_history[0][@"text"] UTF8String] : "-");
+        if (!dedupe_ok) fails++;
+        NSData *fileData = [NSData dataWithContentsOfFile:bt_history_path()];
+        id fileJson = fileData ? [NSJSONSerialization JSONObjectWithData:fileData
+            options:0 error:nil] : nil;
+        BOOL file_ok = [fileJson isKindOfClass:NSArray.class] &&
+            [fileJson count] == 2;
+        printf("HISTORY file %s path=%s\n", file_ok ? "PASS" : "FAIL",
+            bt_history_path().UTF8String);
+        if (!file_ok) fails++;
+        [g_history_table reloadData];
+        [g_history_table selectRowIndexes:[NSIndexSet indexSetWithIndex:1]
+            byExtendingSelection:NO];
+        int target = g_done_count + 1;
+        [g_target historyClicked:nil];
+        bt_selftest_drain();
+        bt_pump_until_done(target, 25);
+        BOOL refill_ok = [g_input.string isEqualToString:@"History test alpha."] &&
+            g_output.string.length > 0;
+        printf("HISTORY click-refill-translate %s input=%s output=%s\n",
+            refill_ok ? "PASS" : "FAIL", g_input.string.UTF8String,
+            g_output.string.UTF8String);
+        if (!refill_ok) fails++;
+        bt_history_clear();
+        NSData *cleared = [NSData dataWithContentsOfFile:bt_history_path()];
+        id clearedJson = cleared ? [NSJSONSerialization JSONObjectWithData:cleared
+            options:0 error:nil] : nil;
+        BOOL clear_ok = g_history.count == 0 &&
+            [clearedJson isKindOfClass:NSArray.class] && [clearedJson count] == 0;
+        printf("HISTORY clear %s count=%lu\n", clear_ok ? "PASS" : "FAIL",
+            (unsigned long)g_history.count);
+        if (!clear_ok) fails++;
+        if (backup) [backup writeToFile:bt_history_path() atomically:YES];
+        else [[NSFileManager defaultManager] removeItemAtPath:bt_history_path()
+            error:nil];
+        g_history = nil;
+        bt_history_load();
+        bt_history_reload_table();
+        printf("HISTORY done fails=%d\n", fails);
+        return fails ? 1 : 0;
+    }
+    if ([mode isEqualToString:@"--selftest-default-engine"]) {
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        id saved = [d objectForKey:@"bt_engine"];
+        [d removeObjectForKey:@"bt_engine"];
+        NSView *v = bt_build_popover_view();
+        (void)v;
+        BOOL ui_ok = g_engine_seg.segmentCount == 2 &&
+            g_engine_seg.selectedSegment == 0 &&
+            [[g_engine_seg labelForSegment:0] isEqualToString:@"Bing"] &&
+            [[g_engine_seg labelForSegment:1] isEqualToString:@"大模型"] &&
+            g_download_btn == nil;
+        printf("DEFAULT-ENGINE two-segments-bing-selected %s seg=%ld\n",
+            ui_ok ? "PASS" : "FAIL", (long)g_engine_seg.selectedSegment);
+        /* 旧 Apple 值迁移 */
+        [d setInteger:0 forKey:@"bt_engine"];
+        int migrated = bt_saved_engine();
+        BOOL mig_ok = migrated == 1 && [d integerForKey:@"bt_engine"] == 1;
+        printf("DEFAULT-ENGINE apple-migrates-bing %s engine=%d\n",
+            mig_ok ? "PASS" : "FAIL", migrated);
+        g_stash_text = @"Default engine test sentence.";
+        int target = g_done_count + 1;
+        bt_app_execute(bt_saved_engine(), 1);
+        bt_pump_until_done(target, 25);
+        BOOL trans_ok = g_output.string.length > 0;
+        printf("DEFAULT-ENGINE bing-translate %s output=%s\n",
+            trans_ok ? "PASS" : "FAIL", g_output.string.UTF8String);
+        if (saved) [d setObject:saved forKey:@"bt_engine"];
+        else [d removeObjectForKey:@"bt_engine"];
+        return (ui_ok && mig_ok && trans_ok) ? 0 : 1;
+    }
+    if ([mode isEqualToString:@"--selftest-memory"]) {
+        NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+        NSInteger savedEngine = [d integerForKey:@"bt_engine"];
+        NSInteger savedDir = [d integerForKey:@"bt_dir_mode"];
+        [d setInteger:1 forKey:@"bt_engine"];
+        [d setInteger:2 forKey:@"bt_dir_mode"];
+        NSView *v = bt_build_popover_view();
+        (void)v;
+        BOOL ok = g_engine_seg.selectedSegment == 0 &&
+            g_dir_seg.selectedSegment == 2;
+        printf("MEMORY engine-dir-restore %s engine=%ld dir=%ld\n",
+            ok ? "PASS" : "FAIL", (long)g_engine_seg.selectedSegment,
+            (long)g_dir_seg.selectedSegment);
+        [d setInteger:savedEngine forKey:@"bt_engine"];
+        [d setInteger:savedDir forKey:@"bt_dir_mode"];
+        return ok ? 0 : 1;
+    }
+    if ([mode isEqualToString:@"--selftest-login-item"] && args.count >= 2) {
+        NSString *op = args[1];
+        NSError *err = nil;
+        BOOL ok = YES;
+        if ([op isEqualToString:@"on"])
+            ok = [SMAppService.mainAppService registerAndReturnError:&err];
+        else if ([op isEqualToString:@"off"])
+            ok = [SMAppService.mainAppService unregisterAndReturnError:&err];
+        else if (![op isEqualToString:@"status"])
+            return 64;
+        SMAppServiceStatus status = SMAppService.mainAppService.status;
+        printf("LOGIN op=%s ok=%d status=%ld enabled=%d err=%s\n",
+            op.UTF8String, ok, (long)status,
+            status == SMAppServiceStatusEnabled,
+            (err.localizedDescription ?: @"-").UTF8String);
+        if (!ok) return 1;
+        if ([op isEqualToString:@"on"])
+            return status == SMAppServiceStatusEnabled ? 0 : 1;
+        if ([op isEqualToString:@"off"])
+            return status != SMAppServiceStatusEnabled ? 0 : 1;
+        return 0;
+    }
+    if ([mode isEqualToString:@"--selftest-settings-ui"] && args.count >= 2) {
+        bt_show_settings();
+        [g_settings_win setFrameOrigin:NSMakePoint(-3000, -3000)];
+        bt_pump_brief();
+        NSView *v = g_settings_win.contentView;
+        NSRect r = v.bounds;
+        NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:r];
+        [v cacheDisplayInRect:r toBitmapImageRep:rep];
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        BOOL wrote = [png writeToFile:args[1] atomically:YES];
+        SMAppServiceStatus status = SMAppService.mainAppService.status;
+        printf("SETTINGS-RENDER path=%s bytes=%lu ok=%d login_check=%ld login_status=%ld\n",
+            args[1].UTF8String, (unsigned long)png.length, wrote,
+            (long)g_login_check.state, (long)status);
+        [g_settings_win close];
+        return wrote ? 0 : 1;
     }
     return 64;
 }
@@ -764,6 +1668,7 @@ int bt_app_init(void) {
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
         g_target = [[BTTarget alloc] init];
+        bt_install_main_menu();
         if (selftest) {
             [app finishLaunching];
             int rc = bt_selftest([args subarrayWithRange:NSMakeRange(1, args.count - 1)]);
@@ -787,6 +1692,7 @@ int bt_app_init(void) {
         [[NSAppleEventManager sharedAppleEventManager]
             setEventHandler:g_target andSelector:@selector(handleURL:withReply:)
             forEventClass:kInternetEventClass andEventID:kAEGetURL];
+        bt_register_hotkey(bt_saved_hotkey_code(), bt_saved_hotkey_mods());
         [app finishLaunching];
         bt_log_ns([NSString stringWithFormat:
             @"started status_item=1 icon=%d bundle=%@",
